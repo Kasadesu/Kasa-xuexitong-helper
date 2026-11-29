@@ -3700,6 +3700,51 @@ input:checked + .toggle-slider:before {
 		lastClickMode = "human";
 		return true;
 	};
+	var clickWithVerify = async (el, options) => {
+		if (!el) return "none";
+		const signal = options.signal;
+		const check = () => {
+			try {
+				return options.verify();
+			} catch {
+				return false;
+			}
+		};
+		const waitCheck = async (ms) => {
+			try {
+				await sleep(ms, signal);
+			} catch {
+				return;
+			}
+		};
+		if (!isRealBrowserDom(el)) {
+			await clickLikeHuman(el, {
+				...options,
+				verify: void 0
+			});
+			return lastClickMode === "human" ? "human" : "none";
+		}
+		await clickLikeHuman(el, {
+			...options,
+			verify: void 0
+		});
+		const modeAfterHuman = lastClickMode;
+		await waitCheck(options.checkDelayMs ?? 120);
+		if (check()) return modeAfterHuman === "human" ? "human" : "human-then-native";
+		if (options.allowNativeFallback === false) return modeAfterHuman === "human" ? "human" : "none";
+		if (!isRealBrowserDom(el)) return modeAfterHuman === "human" ? "human" : "none";
+		lastClickMode = "fallback-verify";
+		try {
+			el.click?.();
+		} catch {}
+		await waitCheck(options.checkDelayMs ?? 120);
+		if (check()) return "human-then-native";
+		try {
+			el.click?.();
+		} catch {}
+		await waitCheck(options.checkDelayMs ?? 120);
+		return check() ? "native" : "native";
+	};
 	var clickLikeHumanSync = (el) => {
 		if (!el) return false;
 		if (!isRealBrowserDom(el) || !canDispatch(el)) {
@@ -28943,10 +28988,11 @@ input:checked + .toggle-slider:before {
 					if (!isPopupOptionSelected(optItem.el)) {
 						if (isElementUiOption) {
 							const primaryClickTarget = optItem.el.matches?.("label.el-radio, label.el-checkbox, .el-radio, .el-checkbox, .nodeLab, .topic-item") || typeof optItem.el.matches !== "function" ? optItem.el : optItem.el.querySelector("label.el-radio, label.el-checkbox, .el-radio, .el-checkbox, .nodeLab, .el-radio__input, .el-checkbox__input") || optItem.el;
-							await clickLikeHuman(primaryClickTarget, {
+							await clickWithVerify(primaryClickTarget, {
 								signal,
 								scrollIntoView: false,
-								verify: () => isPopupOptionSelected(optItem.el)
+								verify: () => isPopupOptionSelected(optItem.el),
+								checkDelayMs: 120
 							});
 							try {
 								await sleep(50, signal);
@@ -28955,10 +29001,11 @@ input:checked + .toggle-slider:before {
 							}
 							if (!isCurrent() || signal.aborted) return false;
 							if (!isPopupOptionSelected(optItem.el) && optItem.clickableEl !== primaryClickTarget) {
-								await clickLikeHuman(optItem.clickableEl, {
+								await clickWithVerify(optItem.clickableEl, {
 									signal,
 									scrollIntoView: false,
-									verify: () => isPopupOptionSelected(optItem.el)
+									verify: () => isPopupOptionSelected(optItem.el),
+									checkDelayMs: 120
 								});
 								try {
 									await sleep(50, signal);
@@ -28968,17 +29015,19 @@ input:checked + .toggle-slider:before {
 								if (!isCurrent() || signal.aborted) return false;
 							}
 						} else {
-							await clickLikeHuman(optItem.el, {
+							await clickWithVerify(optItem.el, {
 								signal,
 								scrollIntoView: false,
-								verify: () => isPopupOptionSelected(optItem.el)
+								verify: () => isPopupOptionSelected(optItem.el),
+								checkDelayMs: 120
 							});
 							await Promise.resolve();
 							if (!isPopupOptionSelected(optItem.el) && optItem.clickableEl !== optItem.el) {
-								await clickLikeHuman(optItem.clickableEl, {
+								await clickWithVerify(optItem.clickableEl, {
 									signal,
 									scrollIntoView: false,
-									verify: () => isPopupOptionSelected(optItem.el)
+									verify: () => isPopupOptionSelected(optItem.el),
+									checkDelayMs: 120
 								});
 								await Promise.resolve();
 							}
@@ -29004,12 +29053,15 @@ input:checked + .toggle-slider:before {
 		const verifyCloseDelay = timing?.verifyCloseDelayMs ?? 350;
 		if (primaryBtn) {
 			recordZhihuishuFlightEvent("点击随堂弹题主按钮", describeClickTarget(primaryBtn), doc);
-			await clickLikeHuman(primaryBtn, {
-				signal,
-				scrollIntoView: false
-			});
 			const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || "").replace(/\s+/g, "");
+			const closeMode = await clickWithVerify(primaryBtn, {
+				signal,
+				scrollIntoView: false,
+				verify: () => !findVisiblePopupTestDialog(doc),
+				checkDelayMs: 220
+			});
 			store.addLog(btnLabel.includes("提交") ? `已点击智慧树弹题【${btnLabel || "提交作答"}】按钮` : "已点击智慧树弹题关闭/确定按钮", "info");
+			if (closeMode !== "human") store.addLog(`[弹题关闭] 拟真点击未生效，已用原生点击兜底（${closeMode}）`, "warning");
 			if (verifyCloseDelay > 0) {
 				try {
 					await sleep(verifyCloseDelay, signal);
@@ -29027,11 +29079,14 @@ input:checked + .toggle-slider:before {
 			});
 			if (secondaryBtn) {
 				recordZhihuishuFlightEvent("点击随堂弹题关闭按钮", describeClickTarget(secondaryBtn), doc);
-				await clickLikeHuman(secondaryBtn, {
+				const closeMode2 = await clickWithVerify(secondaryBtn, {
 					signal,
-					scrollIntoView: false
+					scrollIntoView: false,
+					verify: () => !findVisiblePopupTestDialog(doc),
+					checkDelayMs: 220
 				});
 				store.addLog("已点击弹题提交后关闭/继续学习按钮", "info");
+				if (closeMode2 !== "human") store.addLog(`[弹题关闭] 第二阶段已用原生点击兜底（${closeMode2}）`, "info");
 				if (verifyCloseDelay > 0) {
 					try {
 						await sleep(verifyCloseDelay, signal);
