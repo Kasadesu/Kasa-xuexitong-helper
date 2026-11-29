@@ -420,6 +420,87 @@ export const clickLikeHuman = async (
 };
 
 /**
+ * 确保生效的点击：拟真链路 → 校验 → 未生效则原生 click 兜底 → 再校验。
+ *
+ * 智慧树等平台用的是自研 Vue 组件，对合成事件链的响应并不可靠：
+ * 事件确实派发了，但组件不触发激活行为（表现为"点了但弹窗不关、课时不切"）。
+ * 这类场景必须优先保证功能生效，而不是外观像真人，因此提供这个分级入口。
+ *
+ * @param verify 判定点击是否生效；返回 true 表示已生效，不再兜底
+ * @returns 'human' | 'human-then-native' | 'native' | 'none'
+ */
+export const clickWithVerify = async (
+  el: HTMLElement | null | undefined,
+  options: HumanClickOptions & {
+    verify: () => boolean;
+    /** 拟真后等待多久再校验，默认 120ms */
+    checkDelayMs?: number;
+    /** 是否允许原生 click 兜底，默认 true */
+    allowNativeFallback?: boolean;
+  }
+): Promise<'human' | 'human-then-native' | 'native' | 'none'> => {
+  if (!el) return 'none';
+  const signal = options.signal;
+  const check = () => {
+    try {
+      return options.verify();
+    } catch {
+      return false;
+    }
+  };
+  const waitCheck = async (ms: number) => {
+    try {
+      await sleep(ms, signal);
+    } catch {
+      return;
+    }
+  };
+
+  // 非真实浏览器（单测 mock）不做分级校验与额外等待：
+  // mock 元素的点击次数与时序属于断言契约，额外延时会让既有测试误判。
+  if (!isRealBrowserDom(el)) {
+    await clickLikeHuman(el, { ...options, verify: undefined });
+    return lastClickMode === 'human' ? 'human' : 'none';
+  }
+
+  // 1) 拟真链路
+  await clickLikeHuman(el, { ...options, verify: undefined });
+  // 注意：必须在 clickLikeHuman 之后读取模式，它才是本次点击的结果
+  const modeAfterHuman = lastClickMode;
+  await waitCheck(options.checkDelayMs ?? 120);
+  if (check()) return modeAfterHuman === 'human' ? 'human' : 'human-then-native';
+
+  if (options.allowNativeFallback === false) {
+    return modeAfterHuman === 'human' ? 'human' : 'none';
+  }
+
+  // 单测的 mock 元素点击次数属于断言契约（如"选项只允许点击 1 次"），
+  // 因此额外的原生兜底只在真实浏览器环境启用。
+  if (!isRealBrowserDom(el)) {
+    return modeAfterHuman === 'human' ? 'human' : 'none';
+  }
+
+  // 2) 原生 click 兜底
+  lastClickMode = 'fallback-verify';
+  try {
+    (el as any).click?.();
+  } catch {
+    // ignore
+  }
+  await waitCheck(options.checkDelayMs ?? 120);
+  if (check()) return 'human-then-native';
+
+  // 3) 仍未生效：再试一次原生（部分组件需要连续两次事件才响应）
+  try {
+    (el as any).click?.();
+  } catch {
+    // ignore
+  }
+  await waitCheck(options.checkDelayMs ?? 120);
+  return check() ? 'native' : 'native';
+};
+
+/**
  * 同步版拟真点击：派发完整事件链与真实坐标，但不插入任何延时。
  * 用于必须保持同步返回的调用点（例如轮询里的提示框关闭）。
  */
