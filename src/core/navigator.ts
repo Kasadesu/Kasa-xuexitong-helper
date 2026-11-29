@@ -1,5 +1,7 @@
 import { store } from '../store';
 import { sleep, getHumanJitterDelay } from './lifecycle';
+import { clickLikeHuman } from './human-input';
+import { awaitSideEffectSlot } from './pacing';
 
 /**
  * Triggers native navigation to the next chapter with anti-detection human delay
@@ -43,7 +45,8 @@ export const tryNavigateNextChapter = async (
 
   if (nextBtn) {
     store.addLog('触发原生下一章节跳转', 'success');
-    nextBtn.click();
+    await awaitSideEffectSlot('switch', { signal });
+    await clickLikeHuman(nextBtn, { signal, scrollIntoView: false });
     return true;
   } else {
     store.addLog('未找到下一章节跳转按钮，可能已至课程末尾', 'warning');
