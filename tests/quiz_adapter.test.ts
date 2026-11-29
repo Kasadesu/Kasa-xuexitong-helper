@@ -95,6 +95,11 @@ import {
   isZhihuishuExamPage,
   findVisiblePopupTestDialog,
   findVisibleZhihuishuCaptchaDialog,
+  recordZhihuishuFlightEvent,
+  markZhihuishuFlightUnload,
+  readZhihuishuFlightState,
+  clearZhihuishuFlightState,
+  replayZhihuishuFlightRecorderIfRedirected,
   dismissZhihuishuTipDialog,
   solveZhihuishuPopupTest,
   findNextZhihuishuVideoItem,
@@ -9848,6 +9853,82 @@ C 是温迪（风神巴巴托斯）
         store.config.randomDelayBase = prevDelayBase;
         store.config.randomDelayJitter = prevDelayJitter;
         store.acknowledgeAllErrors();
+      }
+    });
+
+    it('25.17 跨页黑匣子日志（GM 跨子域记录 + 跳回 www.zhihuishu.com 自动回放清仓）与自定义类名安全验证兜底识别', () => {
+      const prevGmGet = (globalThis as any).GM_getValue;
+      const prevGmSet = (globalThis as any).GM_setValue;
+      const gmMap = new Map<string, any>();
+
+      (globalThis as any).GM_getValue = (k: string, defVal: any) => (gmMap.has(k) ? gmMap.get(k) : defVal);
+      (globalThis as any).GM_setValue = (k: string, v: any) => {
+        gmMap.set(k, v);
+      };
+
+      try {
+        clearZhihuishuFlightState();
+        store.logs = [];
+
+        // 1. 自定义无 dialog/modal/verify 类名的安全验证遮罩兜底命中
+        const customMask: any = {
+          tagName: 'DIV',
+          className: 'custom-mask-wrapper',
+          style: { display: 'block', visibility: '' },
+          innerText: '请完成安全验证 请点击立方体颜色一样的大写N',
+          textContent: '请完成安全验证 请点击立方体颜色一样的大写N',
+          closest: () => null,
+          contains: () => false
+        };
+        const mockDocMask: any = {
+          defaultView: { getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) },
+          querySelectorAll: (sel: string) => (sel.includes('[class*="mask"]') ? [customMask] : [])
+        };
+        assert.equal(
+          findVisibleZhihuishuCaptchaDialog(mockDocMask),
+          customMask,
+          '自定义 .custom-mask-wrapper 类名的安全验证弹窗必须被 Tier 3 兜底命中'
+        );
+
+        // 2. 在课程页写入黑匣子轨迹 + beforeunload 离开事件
+        const courseDoc: any = {
+          location: {
+            href: 'https://wisdom-mooc.zhihuishu.com/study/index?recruitAndCourseId=abc123'
+          },
+          querySelector: () => null,
+          querySelectorAll: () => []
+        };
+        recordZhihuishuFlightEvent('判定当前视频完成', '2.1 架构基础 (进度 96.2%)', courseDoc);
+        recordZhihuishuFlightEvent('点击切换下一节', '<DIV.item-box> "2.2 计算系统"', courseDoc);
+        markZhihuishuFlightUnload(courseDoc);
+
+        const saved = readZhihuishuFlightState();
+        assert.ok(saved && saved.events.length === 3, '黑匣子应持久化 3 条记录');
+
+        // 仍在课程页时不回放
+        assert.equal(replayZhihuishuFlightRecorderIfRedirected(courseDoc), false);
+
+        // 3. 跳回 https://www.zhihuishu.com/ 后启动自动回放并清仓
+        const homeDoc: any = {
+          location: { href: 'https://www.zhihuishu.com/' },
+          querySelector: () => null,
+          querySelectorAll: () => []
+        };
+        const replayed = replayZhihuishuFlightRecorderIfRedirected(homeDoc);
+        assert.equal(replayed, true, '跳回 www.zhihuishu.com 后必须触发黑匣子回放');
+
+        const allLogs = store.logs.map((l) => l.message).join('\n');
+        assert.ok(allLogs.includes('[黑匣子回放]'), '日志应包含黑匣子回放头');
+        assert.ok(allLogs.includes('点击切换下一节') && allLogs.includes('2.2 计算系统'), '应还原最后点击元素信息');
+        assert.ok(allLogs.includes('beforeunload/pagehide'), '应还原页面离开事件');
+
+        // 回放后已清仓，再次刷新不重复刷屏
+        assert.equal(readZhihuishuFlightState(), null, '回放完成后应清空旧黑匣子记录');
+        assert.equal(replayZhihuishuFlightRecorderIfRedirected(homeDoc), false);
+      } finally {
+        clearZhihuishuFlightState();
+        (globalThis as any).GM_getValue = prevGmGet;
+        (globalThis as any).GM_setValue = prevGmSet;
       }
     });
   });

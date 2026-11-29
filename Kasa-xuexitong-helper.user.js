@@ -27597,6 +27597,99 @@ input:checked + .toggle-slider:before {
 	var lastCompletedLessonKey = null;
 	var sessionCompletedCourseScope = "";
 	var sessionCompletedLessonLabels = new Set();
+	var ZHS_FLIGHT_RECORDER_KEY = "kasa_zhs_flight_recorder_v1";
+	var ZHS_FLIGHT_MAX_EVENTS = 12;
+	var ZHS_FLIGHT_TTL_MS = 18e5;
+	var formatClockTime = (now = new Date()) => `${now.getHours().toString().padStart(2, "0")}:${now.getMinutes().toString().padStart(2, "0")}:${now.getSeconds().toString().padStart(2, "0")}`;
+	var describeClickTarget = (el) => {
+		if (!el) return "(null)";
+		const tag = (el.tagName || "EL").toUpperCase();
+		const cls = getElementClassString(el).trim().replace(/\s+/g, ".").slice(0, 48);
+		const href = typeof el.getAttribute === "function" ? (el.getAttribute("href") || "").trim().slice(0, 60) : "";
+		const txt = getNormalizedText(el).slice(0, 36);
+		return `<${tag}${cls ? `.${cls}` : ""}${href ? ` href="${href}"` : ""}>${txt ? ` "${txt}"` : ""}`;
+	};
+	var readZhihuishuFlightState = () => {
+		try {
+			let raw = null;
+			if (typeof GM_getValue === "function") raw = GM_getValue(ZHS_FLIGHT_RECORDER_KEY, null);
+			if (!raw && typeof localStorage !== "undefined") raw = localStorage.getItem(ZHS_FLIGHT_RECORDER_KEY);
+			if (!raw) return null;
+			const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+			if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.events)) return null;
+			return parsed;
+		} catch {
+			return null;
+		}
+	};
+	var writeZhihuishuFlightState = (state) => {
+		try {
+			const serialized = JSON.stringify(state);
+			if (typeof GM_setValue === "function") GM_setValue(ZHS_FLIGHT_RECORDER_KEY, serialized);
+			if (typeof localStorage !== "undefined") localStorage.setItem(ZHS_FLIGHT_RECORDER_KEY, serialized);
+		} catch {}
+	};
+	var clearZhihuishuFlightState = () => {
+		try {
+			if (typeof GM_setValue === "function") GM_setValue(ZHS_FLIGHT_RECORDER_KEY, "");
+			if (typeof localStorage !== "undefined") localStorage.removeItem(ZHS_FLIGHT_RECORDER_KEY);
+		} catch {}
+	};
+	var recordZhihuishuFlightEvent = (event, detail, doc) => {
+		const now = Date.now();
+		const prev = readZhihuishuFlightState();
+		const curUrl = getZhihuishuHref(doc);
+		const events = prev && now - prev.updatedAt <= ZHS_FLIGHT_TTL_MS ? [...prev.events] : [];
+		events.push({
+			ts: now,
+			time: formatClockTime(new Date(now)),
+			event,
+			detail: detail ? detail.slice(0, 140) : void 0
+		});
+		while (events.length > ZHS_FLIGHT_MAX_EVENTS) events.shift();
+		writeZhihuishuFlightState({
+			sourceUrl: curUrl || prev?.sourceUrl || "",
+			updatedAt: now,
+			unloadedAt: prev?.unloadedAt,
+			events
+		});
+	};
+	var markZhihuishuFlightUnload = (doc) => {
+		const now = Date.now();
+		const prev = readZhihuishuFlightState();
+		const curUrl = getZhihuishuHref(doc);
+		const events = prev && now - prev.updatedAt <= ZHS_FLIGHT_TTL_MS ? [...prev.events] : [];
+		events.push({
+			ts: now,
+			time: formatClockTime(new Date(now)),
+			event: "页面即将离开 (beforeunload/pagehide)",
+			detail: curUrl ? curUrl.slice(0, 140) : void 0
+		});
+		while (events.length > ZHS_FLIGHT_MAX_EVENTS) events.shift();
+		writeZhihuishuFlightState({
+			sourceUrl: curUrl || prev?.sourceUrl || "",
+			updatedAt: now,
+			unloadedAt: now,
+			events
+		});
+	};
+	var replayZhihuishuFlightRecorderIfRedirected = (doc) => {
+		const curUrl = getZhihuishuHref(doc);
+		if (!isZhihuishuHost(curUrl)) return false;
+		if (isZhihuishuVideoPage(doc, curUrl) || isZhihuishuExamPage(doc, curUrl)) return false;
+		const state = readZhihuishuFlightState();
+		if (!state || !state.events.length) return false;
+		if (Date.now() - state.updatedAt > ZHS_FLIGHT_TTL_MS) {
+			clearZhihuishuFlightState();
+			return false;
+		}
+		if (state.sourceUrl && state.sourceUrl === curUrl) return false;
+		const recent = state.events.slice(-8);
+		store.addLog(`[黑匣子回放] 检测到刚离开课程页（${state.sourceUrl || "未知课程页"}），离开前最后 ${recent.length} 条记录如下：`, "warning");
+		for (const ev of recent) store.addLog(`[黑匣子 ${ev.time}] ${ev.event}${ev.detail ? ` | ${ev.detail}` : ""}`, /点击|安全验证|离开/.test(ev.event) ? "warning" : "info");
+		clearZhihuishuFlightState();
+		return true;
+	};
 	var getZhihuishuSwitchCooldownUntil = () => zhihuishuSwitchCooldownUntil;
 	var getLastCompletedZhihuishuLessonKey = () => lastCompletedLessonKey;
 	var clearZhihuishuCompletionSuppression = () => {
@@ -28046,8 +28139,16 @@ input:checked + .toggle-slider:before {
 			if (/请点击.*(?:大写|小写|汉字|字母|图形|颜色一样|依次点击)/.test(txt)) return true;
 			return false;
 		});
-		if (modalCandidates.length === 0) return null;
-		return modalCandidates.find((node, i, arr) => !arr.some((other, j) => i !== j && typeof node.contains === "function" && node.contains(other))) || modalCandidates[0];
+		if (modalCandidates.length > 0) return modalCandidates.find((node, i, arr) => !arr.some((other, j) => i !== j && typeof node.contains === "function" && node.contains(other))) || modalCandidates[0];
+		const genericCaptchaCandidates = Array.from(doc.querySelectorAll("[class*=\"mask\"], [class*=\"overlay\"], [class*=\"box\"], [class*=\"wrap\"], [class*=\"card\"], [class*=\"panel\"], [class*=\"captcha\"], [class*=\"check\"], div")).filter((el) => {
+			if (!isNotHelper(el) || isElementOrAncestorHidden(el, doc)) return false;
+			const txt = getNormalizedText(el);
+			if (txt.length < 4 || txt.length > 220) return false;
+			if (/(?:AI随堂练习|随堂练习|随堂测验|\[(?:单选|多选|判断)题?\]|提交作答)/.test(txt)) return false;
+			return /请完成安全验证|行为验证|人机验证|滑动拼图验证|请点击.*(?:立方体|颜色一样|依次点击)/.test(txt);
+		});
+		if (genericCaptchaCandidates.length === 0) return null;
+		return genericCaptchaCandidates.find((node, i, arr) => !arr.some((other, j) => i !== j && typeof node.contains === "function" && node.contains(other))) || genericCaptchaCandidates[0];
 	};
 	var notifyUserCaptchaRequired = (lessonTitle) => {
 		const title = "智慧树安全验证提醒";
@@ -28119,6 +28220,7 @@ input:checked + .toggle-slider:before {
 				return compact === label || isTipKeyMatch && compact.includes(label);
 			});
 			if (matched) {
+				recordZhihuishuFlightEvent("点击关闭提示弹窗", `${describeClickTarget(matched)} tip="${tipText.slice(0, 40)}"`, doc);
 				matched.click();
 				store.addLog("已自动关闭智慧树提示弹窗", "info");
 				return true;
@@ -28303,6 +28405,7 @@ input:checked + .toggle-slider:before {
 		const primaryBtn = findPopupCloseButton(findVisiblePopupTestDialog(doc) || activeDialog, doc, { postSubmit: false });
 		const verifyCloseDelay = timing?.verifyCloseDelayMs ?? 350;
 		if (primaryBtn) {
+			recordZhihuishuFlightEvent("点击随堂弹题主按钮", describeClickTarget(primaryBtn), doc);
 			primaryBtn.click();
 			const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || "").replace(/\s+/g, "");
 			store.addLog(btnLabel.includes("提交") ? `已点击智慧树弹题【${btnLabel || "提交作答"}】按钮` : "已点击智慧树弹题关闭/确定按钮", "info");
@@ -28322,6 +28425,7 @@ input:checked + .toggle-slider:before {
 				postSubmit: true
 			});
 			if (secondaryBtn) {
+				recordZhihuishuFlightEvent("点击随堂弹题关闭按钮", describeClickTarget(secondaryBtn), doc);
 				secondaryBtn.click();
 				store.addLog("已点击弹题提交后关闭/继续学习按钮", "info");
 				if (verifyCloseDelay > 0) {
@@ -28670,6 +28774,7 @@ input:checked + .toggle-slider:before {
 			const headerTitle = getNormalizedText(header) || `第 ${i + 1} 章`;
 			store.addLog(`当前章节已学完，正在展开下一章【${headerTitle}】...`, "info");
 			expandsDone++;
+			recordZhihuishuFlightEvent("点击展开章节", describeClickTarget(header), doc);
 			header.click();
 			const findExpandedCandidate = () => {
 				const nextAfterExpand = findNextZhihuishuVideoItem(doc);
@@ -28738,6 +28843,7 @@ input:checked + .toggle-slider:before {
 				if (isWaitingForCaptcha) return;
 				isWaitingForCaptcha = true;
 				const lessonTitle = getLessonTitle();
+				recordZhihuishuFlightEvent("检测到安全验证弹窗", lessonTitle, doc);
 				store.updateProgress({
 					title: lessonTitle,
 					status: "paused",
@@ -28765,6 +28871,7 @@ input:checked + .toggle-slider:before {
 				if (!isWaitingForCaptcha) return;
 				isWaitingForCaptcha = false;
 				restoreCaptchaTitle();
+				recordZhihuishuFlightEvent("安全验证弹窗已关闭", getLessonTitle(), doc);
 				store.addLog("安全验证弹窗已关闭，正在自动恢复 1.0x 原速播放...", "success");
 				if (!settled && !isHandlingFinish && context.isCurrent() && !context.signal.aborted && videoElement && videoElement.paused && !isCurrentVideoFinished()) try {
 					videoElement.playbackRate = 1;
@@ -28829,11 +28936,27 @@ input:checked + .toggle-slider:before {
 				vid.removeEventListener("pause", onPause);
 				vid.removeEventListener("ended", onEnded);
 			};
+			const hostWin = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+			let unloadRecorded = false;
+			const onPageUnload = () => {
+				if (unloadRecorded) return;
+				unloadRecorded = true;
+				markZhihuishuFlightUnload(doc);
+			};
+			try {
+				hostWin?.addEventListener?.("beforeunload", onPageUnload);
+				hostWin?.addEventListener?.("pagehide", onPageUnload);
+			} catch {}
+			recordZhihuishuFlightEvent("初始化智慧树视频挂机", getLessonTitle(), doc);
 			const cleanup = () => {
 				clearInterval(checkInterval);
 				restoreCaptchaTitle();
 				detachVideoListeners(videoElement);
 				context.signal.removeEventListener("abort", onAbort);
+				try {
+					hostWin?.removeEventListener?.("beforeunload", onPageUnload);
+					hostWin?.removeEventListener?.("pagehide", onPageUnload);
+				} catch {}
 			};
 			const finish = (pauseVideo = false) => {
 				if (settled) return;
@@ -28863,6 +28986,7 @@ input:checked + .toggle-slider:before {
 				});
 				const completedKey = getZhihuishuLessonKey(doc, videoElement);
 				recordSessionCompletedLesson(doc, prevLessonTitle);
+				recordZhihuishuFlightEvent("判定当前视频完成", `${prevLessonTitle} (进度 ${videoElement && videoElement.duration > 0 ? `${Math.round(videoElement.currentTime / videoElement.duration * 1e3) / 10}%` : "unknown"}, ended=${Boolean(videoElement?.ended)})`, doc);
 				if (store.config.autoNextChapter && context.isCurrent() && !context.signal.aborted) {
 					const nextItem = await findOrExpandNextZhihuishuVideoItem(doc, context.signal, context.isCurrent, { expandDelayMs: options?.chapterExpandDelayMs });
 					if (settled || !context.isCurrent() || context.signal.aborted) return finish();
@@ -28888,6 +29012,7 @@ input:checked + .toggle-slider:before {
 								videoElement?.pause();
 							} catch {}
 							const nextLabel = getNormalizedText(nextItem).slice(0, 40);
+							recordZhihuishuFlightEvent("点击切换下一节", describeClickTarget(nextItem), doc);
 							store.addLog(nextLabel ? `触发智慧树下一节视频切换：【${nextLabel}】` : "触发智慧树下一节视频切换", "success");
 							nextItem.click();
 							const switchWaitTimeoutMs = options?.switchWaitTimeoutMs ?? 4e3;
@@ -29460,6 +29585,7 @@ input:checked + .toggle-slider:before {
 				const panel = document.createElement("kasa-helper-panel");
 				document.body.appendChild(panel);
 				store.addLog("面板已就绪", "info");
+				replayZhihuishuFlightRecorderIfRedirected(document);
 			}
 		};
 		mountPanel();

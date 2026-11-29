@@ -1,6 +1,7 @@
 import './ui/floating-card';
 import { ChapterScheduler } from './core/scheduler';
 import { store } from './store';
+import { replayZhihuishuFlightRecorderIfRedirected } from './adapters/zhihuishu-video';
 
 const init = () => {
   // Only mount UI and start top-level scheduler in top window to prevent duplicate iframe execution
@@ -17,6 +18,7 @@ const init = () => {
       const panel = document.createElement('kasa-helper-panel');
       document.body.appendChild(panel);
       store.addLog('面板已就绪', 'info');
+      replayZhihuishuFlightRecorderIfRedirected(document);
     }
   };
 
