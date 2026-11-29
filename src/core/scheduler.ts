@@ -343,7 +343,7 @@ export class ChapterScheduler {
         return;
       }
       clearStaleExamResumeIfSafe();
-      if (Date.now() < getZhihuishuSwitchCooldownUntil()) {
+      if (Date.now() < getZhihuishuSwitchCooldownUntil(document)) {
         return;
       }
       const completedKey = getLastCompletedZhihuishuLessonKey();

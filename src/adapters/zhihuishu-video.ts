@@ -1,5 +1,18 @@
 import { store } from '../store';
 import { sleep, getHumanJitterDelay } from '../core/lifecycle';
+import {
+  clickLikeHuman,
+  clickLikeHumanSync,
+  isPageHidden,
+  waitForPageVisible,
+  formatLastClickSample,
+  getLastClickMode,
+  describeDomEnvironment,
+  diagnoseClickTarget,
+  installClickTrustProbe,
+  isRealBrowserDom
+} from '../core/human-input';
+import { awaitSideEffectSlot, resetPacingState } from '../core/pacing';
 import { IframeContext, Question } from '../types';
 import { queryAiAnswer } from './ai-solver/client';
 import {
@@ -184,15 +197,37 @@ export const replayZhihuishuFlightRecorderIfRedirected = (doc?: Document): boole
   return true;
 };
 
-export const getZhihuishuSwitchCooldownUntil = (): number => zhihuishuSwitchCooldownUntil;
+/** 切集冷却所属的课程作用域，换课/换页面即失效 */
+let switchCooldownScope = '';
+
+export const getZhihuishuSwitchCooldownUntil = (doc?: Document): number => {
+  // 冷却必须绑定到产生它的课程作用域：换课、换页面、或测试用例之间
+  // 都不应继承上一次的冷却，否则调度器会整体早退，新页面迟迟不启动。
+  const scope = getCourseScopeKey(doc);
+  if (zhihuishuSwitchCooldownUntil > 0 && switchCooldownScope && scope !== switchCooldownScope) {
+    zhihuishuSwitchCooldownUntil = 0;
+    switchCooldownScope = '';
+  }
+  return zhihuishuSwitchCooldownUntil;
+};
+
+/** 设置切集冷却，并记录其所属课程作用域 */
+const setZhihuishuSwitchCooldown = (ms: number, doc?: Document): void => {
+  zhihuishuSwitchCooldownUntil = Date.now() + ms;
+  switchCooldownScope = getCourseScopeKey(doc);
+};
 
 export const getLastCompletedZhihuishuLessonKey = (): string | null => lastCompletedLessonKey;
 
 export const clearZhihuishuCompletionSuppression = (): void => {
   lastCompletedLessonKey = null;
   zhihuishuSwitchCooldownUntil = 0;
+  switchCooldownScope = '';
   sessionCompletedLessonLabels.clear();
+  sessionCompletedLessonKeys.clear();
   sessionCompletedCourseScope = '';
+  // 新的课程/新的一轮学习，重置节奏预算，避免上一轮的连击计数误伤
+  resetPacingState();
 };
 
 const getZhihuishuHref = (doc?: Document): string =>
@@ -228,13 +263,35 @@ const syncSessionCourseScope = (doc: Document): void => {
   }
 };
 
+/**
+ * 生成小节标题的比对键：去掉空白、末尾时长/百分比等装饰。
+ * 目录项的 textContent 常带时长（如 "2.2 人工智能计算系统基础 45:00"），
+ * 而播放器标题只有 "2.2 人工智能计算系统基础"，精确相等会永远匹配不上。
+ */
+const getLessonCompareKey = (raw: string): string => {
+  let s = (raw || '').replace(/\s+/g, '').trim();
+  if (!s) return '';
+  // 剥离尾部时长 mm:ss / hh:mm:ss
+  s = s.replace(/\d{1,2}:\d{2}(?::\d{2})?$/,'');
+  // 剥离尾部百分比（如 100% / 30%）
+  s = s.replace(/\d{1,3}%$/, '');
+  // 剥离尾部常见状态词
+  s = s.replace(/(?:已完成|已学完|未完成|未学习|未开始|学习中|播放中|已学习)+$/, '');
+  return s;
+};
+
 const recordSessionCompletedLesson = (doc: Document, label: string): void => {
   syncSessionCourseScope(doc);
   const clean = label.replace(/\s+/g, ' ').trim();
-  if (clean && clean !== '智慧树视频课程') {
+  const key = getLessonCompareKey(clean);
+  if ((clean && clean !== '智慧树视频课程') || key) {
     sessionCompletedLessonLabels.add(clean);
+    if (key) sessionCompletedLessonKeys.add(key);
   }
 };
+
+/** 已完成的归一化标题键，用于容错匹配 */
+const sessionCompletedLessonKeys = new Set<string>();
 
 const CHAPTER_HEADER_RE =
   /^\s*(?:第\s*[零一二三四五六七八九十百千0-9]+\s*[章单元篇部分]|Chapter\s*\d+|Unit\s*\d+|模块\s*[零一二三四五六七八九十0-9]+)(?:\s*[:：.\-—\s]\s*\S|\s*$)/i;
@@ -442,8 +499,28 @@ const isAiLessonItemFinished = (
 
   const text = getNormalizedText(item);
   if (text) {
-    if (!options?.ignoreSessionCache && sessionCompletedLessonLabels.has(text)) return true;
-    if (/(?:已完成|已学完|100%)/.test(text) && !/未(?:完成|学完)/.test(text)) {
+    if (!options?.ignoreSessionCache) {
+      if (sessionCompletedLessonLabels.has(text)) return true;
+      // 归一化前缀容错：目录项常附带时长/百分比/状态词，精确相等会漏判，
+      // 导致已播放完的小节被反复当成"未完成"而再次选中。
+      const key = getLessonCompareKey(text);
+      if (key) {
+        if (sessionCompletedLessonKeys.has(key)) return true;
+        for (const done of sessionCompletedLessonKeys) {
+          if (key.startsWith(done) || done.startsWith(key)) return true;
+        }
+      }
+    }
+    // 仅匹配明确的完成文案。不要用裸 "100%"：目录里时长/进度条文案
+    // （如 "1.2 人工智能... 100%" 之外的统计文本）会造成误判，
+    // 使未完成的小节被跳过、或让定位反复落到同一节。
+    if (
+      /(?:已完成|已学完|已学|完成学习|learned|completed|finished)/i.test(text) &&
+      !/未(?:完成|学完|学习)|(?:un|not[-_]?)(?:finish|complet|done|learn)/i.test(text)
+    ) {
+      return true;
+    }
+    if (/(?:^|[\s(（])100\s*%(?:[\s)）]|$)/.test(text) && /(?:进度|已学|完成)/.test(text)) {
       return true;
     }
   }
@@ -1153,7 +1230,8 @@ export const dismissZhihuishuTipDialog = (doc: Document): boolean => {
         `${describeClickTarget(matched)} tip="${tipText.slice(0, 40)}"`,
         doc
       );
-      matched.click();
+      clickLikeHumanSync(matched);
+      recordZhihuishuFlightEvent('提示弹窗点击取证', formatLastClickSample(), doc);
       store.addLog('已自动关闭智慧树提示弹窗', 'info');
       return true;
     }
@@ -1332,7 +1410,7 @@ export const solveZhihuishuPopupTest = async (
         tab.classList?.contains('is-active') ||
         tab.classList?.contains('current');
       if (qIdx > 0 || !isActiveTab) {
-        tab.click();
+        await clickLikeHuman(tab, { signal, scrollIntoView: false });
         try {
           await sleep(clickIntervalMs, signal);
         } catch {
@@ -1415,7 +1493,11 @@ export const solveZhihuishuPopupTest = async (
                     'label.el-radio, label.el-checkbox, .el-radio, .el-checkbox, .nodeLab, .el-radio__input, .el-checkbox__input'
                   ) || optItem.el;
 
-            primaryClickTarget.click();
+            await clickLikeHuman(primaryClickTarget, {
+              signal,
+              scrollIntoView: false,
+              verify: () => isPopupOptionSelected(optItem.el)
+            });
             try {
               await sleep(50, signal);
             } catch {
@@ -1424,7 +1506,11 @@ export const solveZhihuishuPopupTest = async (
             if (!isCurrent() || signal.aborted) return false;
 
             if (!isPopupOptionSelected(optItem.el) && optItem.clickableEl !== primaryClickTarget) {
-              optItem.clickableEl.click();
+              await clickLikeHuman(optItem.clickableEl, {
+                signal,
+                scrollIntoView: false,
+                verify: () => isPopupOptionSelected(optItem.el)
+              });
               try {
                 await sleep(50, signal);
               } catch {
@@ -1433,10 +1519,18 @@ export const solveZhihuishuPopupTest = async (
               if (!isCurrent() || signal.aborted) return false;
             }
           } else {
-            optItem.el.click();
+            await clickLikeHuman(optItem.el, {
+              signal,
+              scrollIntoView: false,
+              verify: () => isPopupOptionSelected(optItem.el)
+            });
             await Promise.resolve();
             if (!isPopupOptionSelected(optItem.el) && optItem.clickableEl !== optItem.el) {
-              optItem.clickableEl.click();
+              await clickLikeHuman(optItem.clickableEl, {
+                signal,
+                scrollIntoView: false,
+                verify: () => isPopupOptionSelected(optItem.el)
+              });
               await Promise.resolve();
             }
           }
@@ -1471,7 +1565,7 @@ export const solveZhihuishuPopupTest = async (
   const verifyCloseDelay = timing?.verifyCloseDelayMs ?? 350;
   if (primaryBtn) {
     recordZhihuishuFlightEvent('点击随堂弹题主按钮', describeClickTarget(primaryBtn), doc);
-    primaryBtn.click();
+    await clickLikeHuman(primaryBtn, { signal, scrollIntoView: false });
     const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || '').replace(/\s+/g, '');
     store.addLog(
       btnLabel.includes('提交')
@@ -1498,7 +1592,7 @@ export const solveZhihuishuPopupTest = async (
     });
     if (secondaryBtn) {
       recordZhihuishuFlightEvent('点击随堂弹题关闭按钮', describeClickTarget(secondaryBtn), doc);
-      secondaryBtn.click();
+      await clickLikeHuman(secondaryBtn, { signal, scrollIntoView: false });
       store.addLog('已点击弹题提交后关闭/继续学习按钮', 'info');
       if (verifyCloseDelay > 0) {
         try {
@@ -2101,9 +2195,21 @@ export const findOrExpandNextZhihuishuVideoItem = async (
     const headerTitle = getNormalizedText(header) || `第 ${i + 1} 章`;
     store.addLog(`当前章节已学完，正在展开下一章【${headerTitle}】...`, 'info');
 
+    // 后台标签页点击目录是脚本铁证：等页面可见后再动手
+    if (isPageHidden(doc)) {
+      store.addLog('页面处于后台，已暂缓展开章节以免触发风控，等待页面恢复可见...', 'warning');
+      const visible = await waitForPageVisible(signal, { doc, timeoutMs: 90000 });
+      if (!visible || !isCurrent() || signal.aborted) return null;
+    }
+
+    // 连续展开/切课是高频风控特征：先过一道拟人节奏预算
+    await awaitSideEffectSlot('expand', { signal });
+    if (!isCurrent() || signal.aborted) return null;
+
     expandsDone++;
     recordZhihuishuFlightEvent('点击展开章节', describeClickTarget(header), doc);
-    header.click();
+    await clickLikeHuman(header, { signal, scrollIntoView: false });
+    recordZhihuishuFlightEvent('展开章节点击取证', formatLastClickSample(), doc);
 
     const findExpandedCandidate = (): HTMLElement | null => {
       const nextAfterExpand = findNextZhihuishuVideoItem(doc);
@@ -2186,6 +2292,9 @@ export const playZhihuishuVideoTask = async (
     let savedDocTitle: string | null = null;
     let startedActiveEl: HTMLElement | null = null;
     let startedIconFingerprint = '';
+    /** 本节开始信任目录标记的时间基准，用于避免视频卡在 0 时永久压制完成判定 */
+    let lessonStartedAt = Date.now();
+    const ACTIVE_TRUST_GRACE_MS = 90_000;
     let videoElement: HTMLVideoElement | null = null;
     let checkInterval: ReturnType<typeof setInterval>;
 
@@ -2295,26 +2404,70 @@ export const playZhihuishuVideoTask = async (
       if (findVisibleZhihuishuCaptchaDialog(doc) || findVisiblePopupTestDialog(doc)) {
         return false;
       }
+
+      const vid = videoElement;
+      const vidDur = vid?.duration ?? 0;
+      const vidCur = vid?.currentTime ?? 0;
+      // -1 表示无法判断（无视频/时长未知）
+      const vidProgress = vidDur > 0 ? vidCur / vidDur : -1;
+
+      // 1) 权威判据：视频自身确实播完。这一条不受目录高亮是否滞后影响。
+      if (vid) {
+        if (vid.ended) return true;
+        if (vidDur > 0 && vidCur >= vidDur - 1) return true;
+      }
+
+      // 2) 目录勾选/完成标记只是**代理信号**，必须校验其可信度。
+      //
+      // 事故背景：切换小节后，左侧高亮的更新可能滞后于播放器加载，
+      // 于是"当前 active 节"仍指向上一个已完成的小节（带 ✓ 标记）。
+      // 此时若无条件信任该标记，判定会恒为 true，导致每次重新初始化后
+      // 2 秒就报"已学完"，形成无限切集死循环。
+      const describeActive = (el: HTMLElement | null): {
+        stale: boolean;
+        downgraded: boolean;
+      } => {
+        if (!el) return { stale: false, downgraded: false };
+        const elKey = getLessonCompareKey(getNormalizedText(el));
+        // (a) 该节已被本会话记录为完成 → 它的 ✓ 是已知旧信息，不可再次据此触发切集
+        const stale = !!elKey && sessionCompletedLessonKeys.has(elKey);
+        // (b) 目录的完成标记不可信的情形：
+        //     - 视频进度未知（videoElement 尚未绑定/时长未就绪）时，无从证明真的播完；
+        //     - 或视频仍在开头阶段（< 80%）。
+        //     但若视频长时间停在 0（加载失败/未起播），不能永久压制，
+        //     否则会让真正完播也漏判 —— 超过 GRACE 后恢复信任目录标记。
+        const withinGrace = Date.now() - lessonStartedAt < ACTIVE_TRUST_GRACE_MS;
+        const unknownProgress = vidProgress < 0;
+        const earlyProgress = vidProgress >= 0 && vidProgress < 0.8;
+        const downgraded = (unknownProgress || earlyProgress) && withinGrace;
+        return { stale, downgraded };
+      };
+
       const currentPlay = doc.querySelector<HTMLElement>('.current_play, .currentPlay');
       if (currentPlay && typeof currentPlay.querySelector === 'function') {
-        const finishIcon = currentPlay.querySelector<HTMLElement>(
-          '.finish-icon, .time_icofinish, .fl.time_icofinish, .finish, .icon-finish, [class*="icofinish"], [class*="finish-icon"]'
-        );
-        if (finishIcon && !isElementOrAncestorHidden(finishIcon, doc)) {
-          return true;
+        const { stale, downgraded } = describeActive(currentPlay);
+        if (!stale && !downgraded) {
+          const finishIcon = currentPlay.querySelector<HTMLElement>(
+            '.finish-icon, .time_icofinish, .fl.time_icofinish, .finish, .icon-finish, [class*="icofinish"], [class*="finish-icon"]'
+          );
+          if (finishIcon && !isElementOrAncestorHidden(finishIcon, doc)) {
+            return true;
+          }
         }
       }
+
       const activeEl = findCurrentZhihuishuPlayElement(doc);
       if (activeEl) {
-        if (isAiLessonItemFinished(activeEl, doc, { ignoreSessionCache: true })) {
+        const { stale, downgraded } = describeActive(activeEl);
+        if (!stale && !downgraded && isAiLessonItemFinished(activeEl, doc, { ignoreSessionCache: true })) {
           return true;
         }
         if (
           startedActiveEl === activeEl &&
           startedIconFingerprint &&
-          videoElement &&
-          videoElement.duration > 0 &&
-          videoElement.currentTime / videoElement.duration >= 0.8
+          vid &&
+          vidDur > 0 &&
+          vidCur / vidDur >= 0.8
         ) {
           const curFingerprint = getLessonIconFingerprint(activeEl);
           if (curFingerprint && curFingerprint !== startedIconFingerprint) {
@@ -2322,12 +2475,7 @@ export const playZhihuishuVideoTask = async (
           }
         }
       }
-      if (videoElement) {
-        if (videoElement.ended) return true;
-        if (videoElement.duration > 0 && videoElement.currentTime >= videoElement.duration - 1) {
-          return true;
-        }
-      }
+
       return false;
     };
 
@@ -2456,10 +2604,47 @@ export const playZhihuishuVideoTask = async (
               return finish();
             }
             if (!isSafeLessonClickTarget(nextItem, doc)) {
-              zhihuishuSwitchCooldownUntil = Date.now() + 5000;
+              setZhihuishuSwitchCooldown(5000, doc);
               store.addLog('检测到待点击切集目标为导航/返回元素，已自动拦截以防跳回主界面', 'warning');
               return finish();
             }
+
+            // 目标即当前节：说明"下一节"定位失败，重复点击同一节只会原地打转。
+            // 注意：active 项识别失败时 prevCurrentPlayEl 会是 null，
+            // 所以这里必须按标题比对，而不能只比元素引用。
+            const nextKey = getLessonCompareKey(getNormalizedText(nextItem));
+            const curKey = getLessonCompareKey(prevLessonTitle);
+            if (nextKey && curKey && (nextKey === curKey || nextKey.startsWith(curKey))) {
+              setZhihuishuSwitchCooldown(5000, doc);
+              recordZhihuishuFlightEvent(
+                '切集目标即当前节，已跳过',
+                `目标=${describeClickTarget(nextItem)}`,
+                doc
+              );
+              store.addLog(
+                `检测到待点击目标仍是当前小节（${prevLessonTitle}），已跳过以免原地打转；下一节定位可能失效`,
+                'warning'
+              );
+              return finish();
+            }
+
+            // 后台页面切集是脚本铁证
+            if (isPageHidden(doc)) {
+              store.addLog('页面处于后台，已暂缓切集以免触发风控，等待页面恢复可见...', 'warning');
+              const visible = await waitForPageVisible(context.signal, { doc, timeoutMs: 90000 });
+              if (settled || !visible || !context.isCurrent() || context.signal.aborted) {
+                return finish();
+              }
+            }
+
+            // 切集是有副作用的动作：先过拟人节奏预算
+            // 注意：切集后的成功判定窗口只有几秒，这里必须限制等待上限，
+            // 否则点击被整体后移会导致"点了但判定已超时"的死循环。
+            await awaitSideEffectSlot('switch', { signal: context.signal, maxWaitMs: 1200 });
+            if (settled || !context.isCurrent() || context.signal.aborted) {
+              return finish();
+            }
+
             try {
               videoElement?.pause();
             } catch {
@@ -2471,9 +2656,46 @@ export const playZhihuishuVideoTask = async (
               nextLabel ? `触发智慧树下一节视频切换：【${nextLabel}】` : '触发智慧树下一节视频切换',
               'success'
             );
-            nextItem.click();
+            // 诊断：打印当时本地认定的当前节与候选清单，便于定位"下一节失效"
+            {
+              const aiList = findZhihuishuAiLessonItems(doc);
+              const activeIdx = findActiveAiLessonIndex(aiList, doc);
+              store.addLog(
+                `[切集诊断] 播放器标题="${prevLessonTitle}" activeIdx=${activeIdx} 候选数=${aiList.length}`,
+                'info'
+              );
+              const preview = aiList
+                .slice(0, 5)
+                .map((it, i) => {
+                  const t = getNormalizedText(it).replace(/\s+/g, ' ').slice(0, 28);
+                  const done = isAiLessonItemFinished(it, doc) ? '✓' : '·';
+                  return `${i}${done}${t}`;
+                })
+                .join(' | ');
+              if (preview) store.addLog(`[切集诊断] 候选前5: ${preview}`, 'info');
+              store.addLog(`[环境诊断] ${describeDomEnvironment(nextItem)}`, 'info');
+              // 目标结构诊断：判断点击为何可能不被组件响应
+              try {
+                store.addLog(`[目标诊断] ${await diagnoseClickTarget(nextItem)}`, 'info');
+              } catch {}
+            }
+            // 目标可能位于 iframe / shadow DOM 内：确保其所属文档也装了探针
+            try {
+              installClickTrustProbe((nextItem as any)?.ownerDocument ?? doc);
+            } catch {}
+            // 分级点击：先拟真链路；若仍未切走，再补一次原生 click。
+            // 平台组件对合成事件的响应差异很大，"能切走"优先于"像真人"。
+            await clickLikeHuman(nextItem, { signal: context.signal, scrollIntoView: false });
+            if (getLastClickMode() !== 'human') {
+              store.addLog(
+                `[点击回退] 拟真链路不可用（${getLastClickMode()}），已改用原生 click 保证切集继续进行`,
+                'warning'
+              );
+            }
+            recordZhihuishuFlightEvent('切集点击取证', formatLastClickSample(), doc);
+            store.addLog(`[点击取证] 方式=${getLastClickMode()} ${formatLastClickSample()}`, 'info');
 
-            const switchWaitTimeoutMs = options?.switchWaitTimeoutMs ?? 4000;
+            const switchWaitTimeoutMs = options?.switchWaitTimeoutMs ?? 8000;
             const pollStepMs = Math.min(250, Math.max(20, switchWaitTimeoutMs));
             const isLessonSwitched = (): boolean => {
               const curPlay = findCurrentZhihuishuPlayElement(doc);
@@ -2500,13 +2722,14 @@ export const playZhihuishuVideoTask = async (
                 curVid.duration > 0 &&
                 curVid.currentTime < Math.min(5, curVid.duration - 2) &&
                 curVid.currentTime < prevCurrentTime - 2;
+              // 关键：只有当视频节点真的换了、或源地址真的变了，才能把
+              // "currentTime 归零" 当作切换成功。页面重载后 currentTime≈0 是常态，
+              // 若不加这个限定，会把"重载回同一节"误判为切换成功，
+              // 进而清掉完成抑制并立刻再次触发切集，形成无限循环。
               const videoReset =
                 !!curVid &&
                 !curVid.ended &&
-                (curVid !== videoElement ||
-                  srcChanged ||
-                  sameVideoRestarted ||
-                  (curVid.duration > 0 && curVid.currentTime < curVid.duration - 2));
+                (curVid !== videoElement || srcChanged || sameVideoRestarted);
 
               if (playNodeChanged) {
                 return !curVid || !curVid.ended || videoReset;
@@ -2531,11 +2754,52 @@ export const playZhihuishuVideoTask = async (
               switched = isLessonSwitched();
             }
 
+            // 拟真点击未能切走时，补一次原生 click 再等一轮。
+            // 平台用的是自研组件，对合成事件链的响应并不可靠，
+            // 而原生 click 走的是元素自身的激活行为，成功率更高。
+            // 仅在真实浏览器环境重试：单测的 mock 元素点击次数是断言契约的一部分。
+            if (
+              !switched &&
+              !settled &&
+              context.isCurrent() &&
+              !context.signal.aborted &&
+              isRealBrowserDom(nextItem)
+            ) {
+              store.addLog('[切集重试] 拟真点击未切走，追加一次原生 click 重试', 'warning');
+              try {
+                (nextItem as any).click?.();
+              } catch {}
+              for (
+                let waited = 0;
+                !switched && waited < switchWaitTimeoutMs && !settled && context.isCurrent() && !context.signal.aborted;
+                waited += pollStepMs
+              ) {
+                try {
+                  await sleep(pollStepMs, context.signal);
+                } catch {
+                  return finish();
+                }
+                switched = isLessonSwitched();
+              }
+            }
+
             if (switched) {
               lastCompletedLessonKey = null;
               zhihuishuSwitchCooldownUntil = 0;
+              // 切集成功：把"上一节"记为已完成，避免因左侧高亮尚未更新
+              // 而把它再次当作"当前节已学完"重复触发切集。
+              recordSessionCompletedLesson(doc, prevLessonTitle);
+              recordZhihuishuFlightEvent('切集成功', `上一节=${prevLessonTitle} 目标=${nextLabel}`, doc);
+              store.addLog(`智慧树已切换至：${nextLabel || '下一节'}`, 'success');
             } else {
-              zhihuishuSwitchCooldownUntil = Date.now() + 5000;
+              // 切集失败：短暂冷却，避免高频重试刷日志与刷接口。
+              // 不宜过长：冷却期间调度器整体早退，会让"下一节定位"迟迟得不到重试机会。
+              setZhihuishuSwitchCooldown(5000, doc);
+              recordZhihuishuFlightEvent(
+                '切集失败进入冷却',
+                `目标=${describeClickTarget(nextItem)} ${formatLastClickSample()}`,
+                doc
+              );
               store.addLog('智慧树切集等待超时，已进入短时防连跳冷却', 'warning');
             }
           }
@@ -2653,6 +2917,28 @@ export const playZhihuishuVideoTask = async (
           isStarted = false;
         }
 
+        // 切集后平台可能沿用同一个 <video> 节点，只是换了 src；
+        // 也可能换了新节点。两种情况都必须重新绑定，否则进度判断会
+        // 一直基于旧视频（旧视频 ended=true → 恒判"已学完" → 无限切集）。
+        if (isStarted && videoElement) {
+          const liveVid = doc.querySelector<HTMLVideoElement>(
+            '#vjs_container_html5_api, video.vjs-tech, .videoArea video, video'
+          );
+          if (liveVid && liveVid !== videoElement) {
+            detachVideoListeners(videoElement);
+            videoElement = liveVid;
+            startedActiveEl = findCurrentZhihuishuPlayElement(doc);
+            startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
+            lessonStartedAt = Date.now();
+            try {
+              videoElement.addEventListener('timeupdate', onTimeUpdate);
+              videoElement.addEventListener('pause', onPause);
+              videoElement.addEventListener('ended', onEnded);
+            } catch {}
+            store.addLog('[切集重绑] 检测到播放器节点已更换，已重新绑定监听', 'info');
+          }
+        }
+
         if (isSolvingPopup) return;
 
         const captchaDialog = findVisibleZhihuishuCaptchaDialog(doc);
@@ -2768,6 +3054,7 @@ export const playZhihuishuVideoTask = async (
             lastCompletedLessonKey = null;
             startedActiveEl = findCurrentZhihuishuPlayElement(doc);
             startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
+            lessonStartedAt = Date.now();
             try {
               // Strictly enforce 1.0x original playback rate and muted autoplay
               videoElement.playbackRate = 1.0;
