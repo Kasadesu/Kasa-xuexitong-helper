@@ -3568,6 +3568,16 @@ input:checked + .toggle-slider:before {
 		if (!el) return false;
 		if (!isRealBrowserDom(el) || !canDispatch(el)) {
 			lastClickMode = "fallback-nodom";
+			scriptClickSample = {
+				ts: Date.now(),
+				isTrusted: false,
+				clientX: 0,
+				clientY: 0,
+				hadPointerChain: false,
+				pressDurationMs: null,
+				pageHidden: false,
+				targetDesc: `${describeEl(el)}(降级:非可派发环境)`
+			};
 			try {
 				el.click?.();
 			} catch {
@@ -3600,6 +3610,17 @@ input:checked + .toggle-slider:before {
 		const rect = safeRect(el);
 		if (!rect || rect.width <= 0 || rect.height <= 0) {
 			lastClickMode = "fallback-norect";
+			const r = rect ? `${Math.round(rect.width)}x${Math.round(rect.height)}` : "null";
+			scriptClickSample = {
+				ts: Date.now(),
+				isTrusted: false,
+				clientX: rect ? Math.round(rect.left) : 0,
+				clientY: rect ? Math.round(rect.top) : 0,
+				hadPointerChain: false,
+				pressDurationMs: null,
+				pageHidden: isPageHidden(el?.ownerDocument),
+				targetDesc: `${describeEl(el)}(降级:无有效几何 矩形=${r})`
+			};
 			try {
 				el.click?.();
 			} catch {
@@ -28341,11 +28362,17 @@ input:checked + .toggle-slider:before {
 		s = s.replace(/(?:已完成|已学完|未完成|未学习|未开始|学习中|播放中|已学习)+$/, "");
 		return s;
 	};
+	var LESSON_TITLE_FALLBACK = "智慧树视频课程";
+	var isFallbackLessonTitle = (raw) => {
+		const compact = (raw || "").replace(/\s+/g, "").trim();
+		return !compact || compact === LESSON_TITLE_FALLBACK;
+	};
 	var recordSessionCompletedLesson = (doc, label) => {
+		if (isFallbackLessonTitle(label)) return;
 		syncSessionCourseScope(doc);
 		const clean = label.replace(/\s+/g, " ").trim();
 		const key = getLessonCompareKey(clean);
-		if (clean && clean !== "智慧树视频课程" || key) {
+		if (clean || key) {
 			sessionCompletedLessonLabels.add(clean);
 			if (key) sessionCompletedLessonKeys.add(key);
 		}
@@ -29593,15 +29620,26 @@ input:checked + .toggle-slider:before {
 				if (explicitTitle) return explicitTitle;
 				return getNormalizedText(findCurrentZhihuishuPlayElement(doc)) || "智慧树视频课程";
 			};
+			const recordFinishBranch = (branch, dur, cur) => {
+				try {
+					if (isRealBrowserDom()) {
+						const pct = dur && dur > 0 && cur !== void 0 ? (cur / dur * 100).toFixed(1) : "n/a";
+						store.addLog(`[完成判定] 分支=${branch} 进度=${pct}%`, "info");
+					}
+				} catch {}
+				return null;
+			};
 			const isCurrentVideoFinished = () => {
 				if (findVisibleZhihuishuCaptchaDialog(doc) || findVisiblePopupTestDialog(doc)) return false;
 				const vid = videoElement;
 				const vidDur = vid?.duration ?? 0;
 				const vidCur = vid?.currentTime ?? 0;
 				const vidProgress = vidDur > 0 ? vidCur / vidDur : -1;
+				let finishBranch = "";
 				if (vid) {
-					if (vid.ended) return true;
-					if (vidDur > 0 && vidCur >= vidDur - 1) return true;
+					if (vid.ended) finishBranch = "video.ended";
+					else if (vidDur > 0 && vidCur >= vidDur - 1) finishBranch = "video.nearEnd";
+					if (finishBranch) return recordFinishBranch(finishBranch, vidDur, vidCur) ?? true;
 				}
 				const describeActive = (el) => {
 					if (!el) return {
@@ -29621,16 +29659,16 @@ input:checked + .toggle-slider:before {
 					const { stale, downgraded } = describeActive(currentPlay);
 					if (!stale && !downgraded) {
 						const finishIcon = currentPlay.querySelector(".finish-icon, .time_icofinish, .fl.time_icofinish, .finish, .icon-finish, [class*=\"icofinish\"], [class*=\"finish-icon\"]");
-						if (finishIcon && !isElementOrAncestorHidden(finishIcon, doc)) return true;
+						if (finishIcon && !isElementOrAncestorHidden(finishIcon, doc)) return recordFinishBranch("currentPlay-finishIcon") ?? true;
 					}
 				}
 				const activeEl = findCurrentZhihuishuPlayElement(doc);
 				if (activeEl) {
 					const { stale, downgraded } = describeActive(activeEl);
-					if (!stale && !downgraded && isAiLessonItemFinished(activeEl, doc, { ignoreSessionCache: true })) return true;
+					if (!stale && !downgraded && isAiLessonItemFinished(activeEl, doc, { ignoreSessionCache: true })) return recordFinishBranch("activeEl-finishedMark") ?? true;
 					if (startedActiveEl === activeEl && startedIconFingerprint && vid && vidDur > 0 && vidCur / vidDur >= .8) {
 						const curFingerprint = getLessonIconFingerprint(activeEl);
-						if (curFingerprint && curFingerprint !== startedIconFingerprint) return true;
+						if (curFingerprint && curFingerprint !== startedIconFingerprint) return recordFinishBranch("activeEl-iconFingerprint") ?? true;
 					}
 				}
 				return false;
