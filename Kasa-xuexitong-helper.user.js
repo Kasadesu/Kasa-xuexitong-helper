@@ -3437,12 +3437,12 @@ input:checked + .toggle-slider:before {
 			return null;
 		}
 	};
-	var buildInit = (type, x, y, buttons) => {
+	var buildInit = (el, type, x, y, buttons) => {
+		const view = getWindowOf(el);
 		const init = {
 			bubbles: true,
 			cancelable: true,
 			composed: true,
-			view: typeof window !== "undefined" ? window : null,
 			detail: type === "click" || type === "mousedown" || type === "mouseup" ? 1 : 0,
 			screenX: x,
 			screenY: y,
@@ -3455,6 +3455,7 @@ input:checked + .toggle-slider:before {
 			shiftKey: false,
 			metaKey: false
 		};
+		if (view) init.view = view;
 		if (type.startsWith("pointer")) {
 			init.pointerId = 1;
 			init.pointerType = "mouse";
@@ -3553,14 +3554,21 @@ input:checked + .toggle-slider:before {
 		return parts.join(" ");
 	};
 	var lastClickMode = "none";
+	var lastFallbackReason = "";
+	var lastDispatchError = "";
 	var getLastClickMode = () => lastClickMode;
+	var getLastFallbackReason = () => lastFallbackReason;
 	var dispatchMouse = (el, type, init) => {
 		try {
 			const EventCtor = type.startsWith("pointer") && getPointerEventCtor(el) ? getPointerEventCtor(el) : getMouseEventCtor(el);
-			if (!EventCtor) return false;
+			if (!EventCtor) {
+				lastDispatchError = `无构造器(type=${type})`;
+				return false;
+			}
 			el.dispatchEvent(new EventCtor(type, init));
 			return true;
-		} catch {
+		} catch (err) {
+			lastDispatchError = `${type}: ${String(err).slice(0, 80)}`;
 			return false;
 		}
 	};
@@ -3568,6 +3576,7 @@ input:checked + .toggle-slider:before {
 		if (!el) return false;
 		if (!isRealBrowserDom(el) || !canDispatch(el)) {
 			lastClickMode = "fallback-nodom";
+			lastFallbackReason = !isRealBrowserDom(el) ? `环境判定失败(ownerDoc=${el?.ownerDocument ? "yes" : "no"}, ctor=${getMouseEventCtor(el) ? "yes" : "no"})` : "元素不可派发事件";
 			scriptClickSample = {
 				ts: Date.now(),
 				isTrusted: false,
@@ -3659,7 +3668,7 @@ input:checked + .toggle-slider:before {
 		let dispatchedCount = 0;
 		for (const step of chain) {
 			if (signal?.aborted) return false;
-			if (dispatchMouse(el, step.type, buildInit(step.type, x, y, step.buttons))) dispatchedCount++;
+			if (dispatchMouse(el, step.type, buildInit(el, step.type, x, y, step.buttons))) dispatchedCount++;
 			try {
 				await sleep(randBetween(stepMin, stepMax), signal);
 			} catch {
@@ -3668,6 +3677,7 @@ input:checked + .toggle-slider:before {
 		}
 		if (dispatchedCount === 0) {
 			lastClickMode = "fallback-nodom";
+			lastFallbackReason = `事件链全部派发失败(${lastDispatchError || "未知"})`;
 			try {
 				el.click?.();
 			} catch {
@@ -3680,8 +3690,8 @@ input:checked + .toggle-slider:before {
 		} catch {
 			return false;
 		}
-		dispatchMouse(el, "pointerup", buildInit("pointerup", x, y, 0));
-		dispatchMouse(el, "mouseup", buildInit("mouseup", x, y, 0));
+		dispatchMouse(el, "pointerup", buildInit(el, "pointerup", x, y, 0));
+		dispatchMouse(el, "mouseup", buildInit(el, "mouseup", x, y, 0));
 		scriptClickSample = {
 			ts: Date.now(),
 			isTrusted: false,
@@ -3694,7 +3704,7 @@ input:checked + .toggle-slider:before {
 		};
 		syntheticClickDepth++;
 		try {
-			dispatchMouse(el, "click", buildInit("click", x, y, 0));
+			dispatchMouse(el, "click", buildInit(el, "click", x, y, 0));
 		} finally {
 			syntheticClickDepth--;
 		}
@@ -3824,7 +3834,7 @@ input:checked + .toggle-slider:before {
 				type: "click",
 				buttons: 0
 			}
-		]) dispatchMouse(el, step.type, buildInit(step.type, x, y, step.buttons));
+		]) dispatchMouse(el, step.type, buildInit(el, step.type, x, y, step.buttons));
 		return true;
 	};
 	var isPageHidden = (doc) => {
@@ -29820,7 +29830,7 @@ input:checked + .toggle-slider:before {
 								signal: context.signal,
 								scrollIntoView: false
 							});
-							if (getLastClickMode() !== "human") store.addLog(`[点击回退] 拟真链路不可用（${getLastClickMode()}），已改用原生 click 保证切集继续进行`, "warning");
+							if (getLastClickMode() !== "human") store.addLog(`[点击回退] 拟真链路不可用（${getLastClickMode()}：${getLastFallbackReason() || "未知原因"}），已改用原生 click 保证切集继续进行`, "warning");
 							recordZhihuishuFlightEvent("切集点击取证", formatLastClickSample(), doc);
 							store.addLog(`[点击取证] 方式=${getLastClickMode()} ${formatLastClickSample()}`, "info");
 							const switchWaitTimeoutMs = options?.switchWaitTimeoutMs ?? 8e3;
