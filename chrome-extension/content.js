@@ -28181,6 +28181,16 @@ input:checked + .toggle-slider:before {
 		burstCount = 0;
 	};
 	var zhihuishuSwitchCooldownUntil = 0;
+	var attemptedSwitchLessonKeys = new Set();
+	var consecutiveSwitchFailures = 0;
+	var MAX_CONSECUTIVE_SWITCH_FAILURES = 2;
+	var autoStoppedBySwitchFailures = false;
+	var isZhihuishuAutoStopped = () => autoStoppedBySwitchFailures;
+	var clearZhihuishuAutoStop = () => {
+		autoStoppedBySwitchFailures = false;
+		consecutiveSwitchFailures = 0;
+		attemptedSwitchLessonKeys.clear();
+	};
 	var lastCompletedLessonKey = null;
 	var sessionCompletedCourseScope = "";
 	var sessionCompletedLessonLabels = new Set();
@@ -28298,6 +28308,9 @@ input:checked + .toggle-slider:before {
 		sessionCompletedLessonLabels.clear();
 		sessionCompletedLessonKeys.clear();
 		sessionCompletedCourseScope = "";
+		attemptedSwitchLessonKeys.clear();
+		consecutiveSwitchFailures = 0;
+		autoStoppedBySwitchFailures = false;
 		resetPacingState();
 	};
 	var getZhihuishuHref = (doc) => doc?.location?.href ?? (typeof window !== "undefined" ? window.location?.href || "" : "");
@@ -29292,6 +29305,17 @@ input:checked + .toggle-slider:before {
 		const activeIdx = findActiveAiLessonIndex(aiItems, doc);
 		return activeIdx >= 0 ? aiItems[activeIdx] : null;
 	};
+	var resolveAlternateClickHost = (el, doc) => {
+		if (!el) return null;
+		const selfCls = getElementClassString(el);
+		if (!/(?:^|\s)item-box(?:\s|$)/.test(selfCls)) return null;
+		const parent = el.parentElement;
+		if (!parent) return null;
+		const pCls = getElementClassString(parent);
+		if (!/(?:^|\s)chapter-item(?:\s|$)/.test(pCls)) return null;
+		if (parent === el) return null;
+		return isSafeLessonClickTarget(parent, doc) ? parent : null;
+	};
 	var findNextZhihuishuVideoItem = (doc) => {
 		if (!doc || typeof doc.querySelectorAll !== "function") return null;
 		const directNextButtons = Array.from(doc.querySelectorAll(".next_lesson, .next_button"));
@@ -29728,6 +29752,13 @@ input:checked + .toggle-slider:before {
 								videoElement?.pause();
 							} catch {}
 							const nextLabel = getNormalizedText(nextItem).slice(0, 40);
+							const nextTryKey = getLessonCompareKey(nextLabel);
+							if (nextTryKey && attemptedSwitchLessonKeys.has(nextTryKey) && isRealBrowserDom(nextItem)) {
+								setZhihuishuSwitchCooldown(5e3, doc);
+								store.addLog(`小节【${nextLabel}】本次会话已尝试过切换但未成功，已停止重复尝试以免触发风控。请手动点击该小节继续，或点击【暂停刷课】后重新开始。`, "error");
+								return finish();
+							}
+							if (nextTryKey) attemptedSwitchLessonKeys.add(nextTryKey);
 							recordZhihuishuFlightEvent("点击切换下一节", describeClickTarget(nextItem), doc);
 							store.addLog(nextLabel ? `触发智慧树下一节视频切换：【${nextLabel}】` : "触发智慧树下一节视频切换", "success");
 							{
@@ -29781,9 +29812,11 @@ input:checked + .toggle-slider:before {
 								switched = isLessonSwitched();
 							}
 							if (!switched && !settled && context.isCurrent() && !context.signal.aborted && isRealBrowserDom(nextItem)) {
-								store.addLog("[切集重试] 拟真点击未切走，追加一次原生 click 重试", "warning");
+								const altHost = resolveAlternateClickHost(nextItem, doc);
+								const retryTarget = altHost ?? nextItem;
+								store.addLog(altHost ? `[切集重试] 改点处理器所在容器 ${describeClickTarget(altHost)}` : "[切集重试] 拟真点击未切走，追加一次原生 click 重试", "warning");
 								try {
-									nextItem.click?.();
+									retryTarget.click?.();
 								} catch {}
 								for (let waited = 0; !switched && waited < switchWaitTimeoutMs && !settled && context.isCurrent() && !context.signal.aborted; waited += pollStepMs) {
 									try {
@@ -29797,13 +29830,18 @@ input:checked + .toggle-slider:before {
 							if (switched) {
 								lastCompletedLessonKey = null;
 								zhihuishuSwitchCooldownUntil = 0;
+								consecutiveSwitchFailures = 0;
 								recordSessionCompletedLesson(doc, prevLessonTitle);
 								recordZhihuishuFlightEvent("切集成功", `上一节=${prevLessonTitle} 目标=${nextLabel}`, doc);
 								store.addLog(`智慧树已切换至：${nextLabel || "下一节"}`, "success");
 							} else {
+								consecutiveSwitchFailures++;
 								setZhihuishuSwitchCooldown(5e3, doc);
 								recordZhihuishuFlightEvent("切集失败进入冷却", `目标=${describeClickTarget(nextItem)} ${formatLastClickSample()}`, doc);
-								store.addLog("智慧树切集等待超时，已进入短时防连跳冷却", "warning");
+								if (consecutiveSwitchFailures >= MAX_CONSECUTIVE_SWITCH_FAILURES) {
+									autoStoppedBySwitchFailures = true;
+									store.addLog(`连续 ${consecutiveSwitchFailures} 次切换小节失败，已自动停止刷课以免被平台踢回首页。请手动点击目标小节确认可正常切换后，再点击【开始刷课】继续。`, "error");
+								} else store.addLog(`智慧树切集等待超时（第 ${consecutiveSwitchFailures} 次），已进入短时防连跳冷却`, "warning");
 							}
 						}
 					} else {
@@ -30162,6 +30200,7 @@ input:checked + .toggle-slider:before {
 		resumeCourse() {
 			this.isCoursePausedByUser = false;
 			clearZhihuishuCompletionSuppression();
+			clearZhihuishuAutoStop();
 			this.processedIframeDocs = new WeakSet();
 			store.updateProgress({ status: "playing" });
 			store.addLog("已继续刷课，正在检测课程任务...", "info");
@@ -30243,6 +30282,7 @@ input:checked + .toggle-slider:before {
 			if (isZhihuishuVideoPage(document)) {
 				store.setActionMode("course");
 				if (this.isCoursePausedByUser) return;
+				if (isZhihuishuAutoStopped()) return;
 				clearStaleExamResumeIfSafe();
 				if (Date.now() < getZhihuishuSwitchCooldownUntil(document)) return;
 				const completedKey = getLastCompletedZhihuishuLessonKey();
