@@ -13,7 +13,9 @@ import {
   getZhihuishuLessonKey,
   getZhihuishuSwitchCooldownUntil,
   getLastCompletedZhihuishuLessonKey,
-  clearZhihuishuCompletionSuppression
+  clearZhihuishuCompletionSuppression,
+  isZhihuishuAutoStopped,
+  clearZhihuishuAutoStop
 } from '../adapters/zhihuishu-video';
 import { tryNavigateNextChapter } from './navigator';
 import { IframeContext } from '../types';
@@ -201,6 +203,8 @@ export class ChapterScheduler {
   public resumeCourse() {
     this.isCoursePausedByUser = false;
     clearZhihuishuCompletionSuppression();
+    // 用户明确要求重新开始：清除切集失败自停状态，重新允许尝试
+    clearZhihuishuAutoStop();
     this.processedIframeDocs = new WeakSet<Document>();
     store.updateProgress({ status: 'playing' });
     store.addLog('已继续刷课，正在检测课程任务...', 'info');
@@ -340,6 +344,10 @@ export class ChapterScheduler {
     if (isZhihuishuVideoPage(document)) {
       store.setActionMode('course');
       if (this.isCoursePausedByUser) {
+        return;
+      }
+      // 反复切集失败时已自动停机：不再重试，避免持续触发平台风控
+      if (isZhihuishuAutoStopped()) {
         return;
       }
       clearStaleExamResumeIfSafe();

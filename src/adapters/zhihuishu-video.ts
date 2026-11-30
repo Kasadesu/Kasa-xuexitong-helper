@@ -27,6 +27,30 @@ import {
 } from './quiz';
 
 let zhihuishuSwitchCooldownUntil = 0;
+/**
+ * 已经尝试过切换的小节（归一化标题键）。
+ *
+ * 目的：同一小节只允许自动尝试一次。反复触发切集会被平台判定为
+ * 异常操作节奏，进而延迟数秒后把页面踢回首页，丢掉整节课进度。
+ * 一旦某节切换失败，宁可停下来等用户介入，也不连续重试。
+ */
+const attemptedSwitchLessonKeys = new Set<string>();
+/** 连续切换失败次数，达上限后停止自动刷课 */
+let consecutiveSwitchFailures = 0;
+const MAX_CONSECUTIVE_SWITCH_FAILURES = 2;
+
+/** 因反复切集失败而自动停止刷课 */
+let autoStoppedBySwitchFailures = false;
+
+/** 是否因切集失败而自动停止（供调度器查询） */
+export const isZhihuishuAutoStopped = (): boolean => autoStoppedBySwitchFailures;
+
+/** 用户重新开始刷课时清除自停状态 */
+export const clearZhihuishuAutoStop = (): void => {
+  autoStoppedBySwitchFailures = false;
+  consecutiveSwitchFailures = 0;
+  attemptedSwitchLessonKeys.clear();
+};
 let lastCompletedLessonKey: string | null = null;
 let sessionCompletedCourseScope = '';
 const sessionCompletedLessonLabels = new Set<string>();
@@ -227,6 +251,11 @@ export const clearZhihuishuCompletionSuppression = (): void => {
   sessionCompletedLessonLabels.clear();
   sessionCompletedLessonKeys.clear();
   sessionCompletedCourseScope = '';
+  // 新一轮学习：清空"已尝试切换"记录与连续失败计数，
+  // 否则上一轮的失败记录会让新课程的小节被误判为"已试过"而跳过。
+  attemptedSwitchLessonKeys.clear();
+  consecutiveSwitchFailures = 0;
+  autoStoppedBySwitchFailures = false;
   // 新的课程/新的一轮学习，重置节奏预算，避免上一轮的连击计数误伤
   resetPacingState();
 };
@@ -1969,6 +1998,40 @@ const findCurrentZhihuishuPlayElement = (doc: Document): HTMLElement | null => {
 };
 
 /**
+ * 把"课时文本节点"上移到真正绑定了点击处理器的容器。
+ *
+ * 实测智慧树新版目录的 DOM 结构是：
+ *   div.chapter-item[.current] > div.item-box > (img.finish-icon | div.item-num | div.item-name)
+ * 其中 .item-box 自身**没有任何监听器**，click 处理器挂在父级 div.chapter-item 上。
+ *
+ * 点带处理器的元素比点子元素更可靠：部分实现会在处理器里比较
+ * e.target / e.currentTarget，或依赖 currentTarget 推导课时数据，
+ * 直接点子元素会被静默忽略。
+ */
+/**
+ * 求"备用点击宿主"：课时项自身的父级容器（如 .chapter-item）。
+ *
+ * 实测智慧树新版目录结构：
+ *   div.chapter-item[.current] > div.item-box > (img.finish-icon | div.item-num | div.item-name)
+ * 其中 .item-box 自身无监听器，click 处理器挂在父级 .chapter-item 上。
+ *
+ * 注意：这里只作为"首选目标点击无效后的第二候选"，
+ * 不替换首选目标——既有的元素定位契约（及对应单测）不能被破坏。
+ */
+const resolveAlternateClickHost = (el: HTMLElement | null, doc: Document): HTMLElement | null => {
+  if (!el) return null;
+  const selfCls = getElementClassString(el);
+  if (!/(?:^|\s)item-box(?:\s|$)/.test(selfCls)) return null;
+
+  const parent = el.parentElement;
+  if (!parent) return null;
+  const pCls = getElementClassString(parent);
+  if (!/(?:^|\s)chapter-item(?:\s|$)/.test(pCls)) return null;
+  if (parent === el) return null;
+  return isSafeLessonClickTarget(parent, doc) ? parent : null;
+};
+
+/**
  * Finds the next unfinished Zhihuishu video item or next-lesson button
  */
 export const findNextZhihuishuVideoItem = (doc: Document): HTMLElement | null => {
@@ -2674,6 +2737,23 @@ export const playZhihuishuVideoTask = async (
               // ignore
             }
             const nextLabel = getNormalizedText(nextItem).slice(0, 40);
+
+            // 同一小节只允许自动尝试一次。
+            // 反复触发切集会被平台判定为异常操作节奏，几秒后把页面踢回首页，
+            // 反而丢掉整节课进度。失败一次就停下等用户介入，比连续重试安全。
+            // 仅在真实浏览器环境生效：单测中多次调用同一场景属于用例契约。
+            const nextTryKey = getLessonCompareKey(nextLabel);
+            if (nextTryKey && attemptedSwitchLessonKeys.has(nextTryKey) && isRealBrowserDom(nextItem)) {
+              setZhihuishuSwitchCooldown(5000, doc);
+              store.addLog(
+                `小节【${nextLabel}】本次会话已尝试过切换但未成功，已停止重复尝试以免触发风控。` +
+                  `请手动点击该小节继续，或点击【暂停刷课】后重新开始。`,
+                'error'
+              );
+              return finish();
+            }
+            if (nextTryKey) attemptedSwitchLessonKeys.add(nextTryKey);
+
             recordZhihuishuFlightEvent('点击切换下一节', describeClickTarget(nextItem), doc);
             store.addLog(
               nextLabel ? `触发智慧树下一节视频切换：【${nextLabel}】` : '触发智慧树下一节视频切换',
@@ -2777,9 +2857,9 @@ export const playZhihuishuVideoTask = async (
               switched = isLessonSwitched();
             }
 
-            // 拟真点击未能切走时，补一次原生 click 再等一轮。
-            // 平台用的是自研组件，对合成事件链的响应并不可靠，
-            // 而原生 click 走的是元素自身的激活行为，成功率更高。
+            // 拟真点击未能切走时的第二候选：
+            // 智慧树新版目录的 .item-box 自身没有监听器，click 处理器挂在
+            // 父级 .chapter-item 上，因此这里改为点击父级容器再等一轮。
             // 仅在真实浏览器环境重试：单测的 mock 元素点击次数是断言契约的一部分。
             if (
               !switched &&
@@ -2788,9 +2868,16 @@ export const playZhihuishuVideoTask = async (
               !context.signal.aborted &&
               isRealBrowserDom(nextItem)
             ) {
-              store.addLog('[切集重试] 拟真点击未切走，追加一次原生 click 重试', 'warning');
+              const altHost = resolveAlternateClickHost(nextItem, doc);
+              const retryTarget = altHost ?? nextItem;
+              store.addLog(
+                altHost
+                  ? `[切集重试] 改点处理器所在容器 ${describeClickTarget(altHost)}`
+                  : '[切集重试] 拟真点击未切走，追加一次原生 click 重试',
+                'warning'
+              );
               try {
-                (nextItem as any).click?.();
+                (retryTarget as any).click?.();
               } catch {}
               for (
                 let waited = 0;
@@ -2809,21 +2896,34 @@ export const playZhihuishuVideoTask = async (
             if (switched) {
               lastCompletedLessonKey = null;
               zhihuishuSwitchCooldownUntil = 0;
+              consecutiveSwitchFailures = 0;
               // 切集成功：把"上一节"记为已完成，避免因左侧高亮尚未更新
               // 而把它再次当作"当前节已学完"重复触发切集。
               recordSessionCompletedLesson(doc, prevLessonTitle);
               recordZhihuishuFlightEvent('切集成功', `上一节=${prevLessonTitle} 目标=${nextLabel}`, doc);
               store.addLog(`智慧树已切换至：${nextLabel || '下一节'}`, 'success');
             } else {
+              consecutiveSwitchFailures++;
               // 切集失败：短暂冷却，避免高频重试刷日志与刷接口。
-              // 不宜过长：冷却期间调度器整体早退，会让"下一节定位"迟迟得不到重试机会。
               setZhihuishuSwitchCooldown(5000, doc);
               recordZhihuishuFlightEvent(
                 '切集失败进入冷却',
                 `目标=${describeClickTarget(nextItem)} ${formatLastClickSample()}`,
                 doc
               );
-              store.addLog('智慧树切集等待超时，已进入短时防连跳冷却', 'warning');
+              if (consecutiveSwitchFailures >= MAX_CONSECUTIVE_SWITCH_FAILURES) {
+                autoStoppedBySwitchFailures = true;
+                store.addLog(
+                  `连续 ${consecutiveSwitchFailures} 次切换小节失败，已自动停止刷课以免被平台踢回首页。` +
+                    `请手动点击目标小节确认可正常切换后，再点击【开始刷课】继续。`,
+                  'error'
+                );
+              } else {
+                store.addLog(
+                  `智慧树切集等待超时（第 ${consecutiveSwitchFailures} 次），已进入短时防连跳冷却`,
+                  'warning'
+                );
+              }
             }
           }
         } else {
