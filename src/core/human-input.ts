@@ -110,16 +110,21 @@ const safeRect = (el: HTMLElement): DOMRect | null => {
 };
 
 const buildInit = (
+  el: any,
   type: string,
   x: number,
   y: number,
   buttons: number
 ): Record<string, unknown> => {
+  // view 必须取元素所属的真实 Window。
+  // 油猴沙箱里的裸 window 是代理对象，不是真正的 Window 实例，
+  // 传给 MouseEvent 构造器会抛 TypeError（member view is not of type Window），
+  // 导致整条事件链派发失败、静默降级为 fallback-nodom。
+  const view = getWindowOf(el);
   const init: Record<string, unknown> = {
     bubbles: true,
     cancelable: true,
     composed: true,
-    view: typeof window !== 'undefined' ? window : null,
     detail: type === 'click' || type === 'mousedown' || type === 'mouseup' ? 1 : 0,
     screenX: x,
     screenY: y,
@@ -133,6 +138,9 @@ const buildInit = (
     shiftKey: false,
     metaKey: false
   };
+  if (view) {
+    init.view = view;
+  }
   if (type.startsWith('pointer')) {
     init.pointerId = 1;
     init.pointerType = 'mouse';
@@ -251,16 +259,32 @@ export const diagnoseClickTarget = async (el: any): Promise<string> => {
  */
 let lastClickMode = 'none';
 
+/** 上一次降级的具体原因（仅在 lastClickMode 为 fallback-* 时有值） */
+let lastFallbackReason = '';
+
+/** 最近一次事件派发失败的原因（用于诊断"为何一个事件都没发出去"） */
+let lastDispatchError = '';
+
 export const getLastClickMode = (): string => lastClickMode;
+
+/** 读取上一次降级原因，便于定位"为何没走拟真链路" */
+export const getLastFallbackReason = (): string => lastFallbackReason;
+
+/** 读取最近一次派发失败原因 */
+export const getLastDispatchError = (): string => lastDispatchError;
 
 const dispatchMouse = (el: HTMLElement, type: string, init: Record<string, unknown>): boolean => {
   try {
     const usePointer = type.startsWith('pointer') && getPointerEventCtor(el);
     const EventCtor: any = usePointer ? getPointerEventCtor(el) : getMouseEventCtor(el);
-    if (!EventCtor) return false;
+    if (!EventCtor) {
+      lastDispatchError = `无构造器(type=${type})`;
+      return false;
+    }
     el.dispatchEvent(new EventCtor(type, init as any));
     return true;
-  } catch {
+  } catch (err) {
+    lastDispatchError = `${type}: ${String(err).slice(0, 80)}`;
     return false;
   }
 };
@@ -278,6 +302,9 @@ export const clickLikeHuman = async (
   // 非真实 DOM（单测 mock）或元素不支持事件派发 → 保持旧行为
   if (!isRealBrowserDom(el) || !canDispatch(el)) {
     lastClickMode = 'fallback-nodom';
+    lastFallbackReason = !isRealBrowserDom(el)
+      ? `环境判定失败(ownerDoc=${el?.ownerDocument ? 'yes' : 'no'}, ctor=${getMouseEventCtor(el) ? 'yes' : 'no'})`
+      : '元素不可派发事件';
     // 降级路径也要写样本，否则日志恒显示"未捕获到 click"，
     // 会掩盖"其实走了降级"这个真实原因。
     scriptClickSample = {
@@ -361,7 +388,7 @@ export const clickLikeHuman = async (
   let dispatchedCount = 0;
   for (const step of chain) {
     if (signal?.aborted) return false;
-    if (dispatchMouse(el, step.type, buildInit(step.type, x, y, step.buttons))) {
+    if (dispatchMouse(el, step.type, buildInit(el, step.type, x, y, step.buttons))) {
       dispatchedCount++;
     }
     try {
@@ -375,6 +402,7 @@ export const clickLikeHuman = async (
   // 此时必须降级，不能谎报"拟真链路已执行"。
   if (dispatchedCount === 0) {
     lastClickMode = 'fallback-nodom';
+    lastFallbackReason = `事件链全部派发失败(${lastDispatchError || '未知'})`;
     try {
       (el as any).click?.();
     } catch {
@@ -390,8 +418,8 @@ export const clickLikeHuman = async (
     return false;
   }
 
-  dispatchMouse(el, 'pointerup', buildInit('pointerup', x, y, 0));
-  dispatchMouse(el, 'mouseup', buildInit('mouseup', x, y, 0));
+  dispatchMouse(el, 'pointerup', buildInit(el, 'pointerup', x, y, 0));
+  dispatchMouse(el, 'mouseup', buildInit(el, 'mouseup', x, y, 0));
 
   // 直接记录本次脚本点击的样本，不依赖探针是否装在目标文档上。
   // 探针只能看到它所在 document 的事件；若目标在 iframe/shadow 内，
@@ -409,7 +437,7 @@ export const clickLikeHuman = async (
   };
   syntheticClickDepth++;
   try {
-    dispatchMouse(el, 'click', buildInit('click', x, y, 0));
+    dispatchMouse(el, 'click', buildInit(el, 'click', x, y, 0));
   } finally {
     syntheticClickDepth--;
   }
@@ -563,7 +591,7 @@ export const clickLikeHumanSync = (el: HTMLElement | null | undefined): boolean 
     { type: 'click', buttons: 0 }
   ];
   for (const step of chain) {
-    dispatchMouse(el, step.type, buildInit(step.type, x, y, step.buttons));
+    dispatchMouse(el, step.type, buildInit(el, step.type, x, y, step.buttons));
   }
   return true;
 };

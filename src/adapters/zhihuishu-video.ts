@@ -8,6 +8,7 @@ import {
   waitForPageVisible,
   formatLastClickSample,
   getLastClickMode,
+  getLastFallbackReason,
   describeDomEnvironment,
   diagnoseClickTarget,
   installClickTrustProbe,
@@ -2830,7 +2831,7 @@ export const playZhihuishuVideoTask = async (
             await clickLikeHuman(nextItem, { signal: context.signal, scrollIntoView: false });
             if (getLastClickMode() !== 'human') {
               store.addLog(
-                `[点击回退] 拟真链路不可用（${getLastClickMode()}），已改用原生 click 保证切集继续进行`,
+                `[点击回退] 拟真链路不可用（${getLastClickMode()}：${getLastFallbackReason() || '未知原因'}），已改用原生 click 保证切集继续进行`,
                 'warning'
               );
             }
