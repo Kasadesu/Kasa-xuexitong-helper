@@ -310,11 +310,23 @@ const getLessonCompareKey = (raw: string): string => {
   return s;
 };
 
+/** 定位不到真实小节标题时的兜底文案，不可作为课时标识使用 */
+const LESSON_TITLE_FALLBACK = '智慧树视频课程';
+
+/** 是否为兜底标题（不代表任何真实小节） */
+const isFallbackLessonTitle = (raw: string): boolean => {
+  const compact = (raw || '').replace(/\s+/g, '').trim();
+  return !compact || compact === LESSON_TITLE_FALLBACK;
+};
+
 const recordSessionCompletedLesson = (doc: Document, label: string): void => {
+  // 兜底标题不代表任何真实小节：若把它记入完成集合，
+  // 会让"已完成"判定对整门课泛化，且污染可点击候选的过滤逻辑。
+  if (isFallbackLessonTitle(label)) return;
   syncSessionCourseScope(doc);
   const clean = label.replace(/\s+/g, ' ').trim();
   const key = getLessonCompareKey(clean);
-  if ((clean && clean !== '智慧树视频课程') || key) {
+  if (clean || key) {
     sessionCompletedLessonLabels.add(clean);
     if (key) sessionCompletedLessonKeys.add(key);
   }
@@ -2486,6 +2498,24 @@ export const playZhihuishuVideoTask = async (
       return activeTitle || '智慧树视频课程';
     };
 
+    /**
+     * 记录完成判定命中的分支（用于诊断），返回 null 供调用方继续按 true 处理。
+     * 只在真实浏览器环境写日志，避免影响单测断言与性能。
+     */
+    const recordFinishBranch = (
+      branch: string,
+      dur?: number,
+      cur?: number
+    ): null => {
+      try {
+        if (isRealBrowserDom()) {
+          const pct = dur && dur > 0 && cur !== undefined ? ((cur / dur) * 100).toFixed(1) : 'n/a';
+          store.addLog(`[完成判定] 分支=${branch} 进度=${pct}%`, 'info');
+        }
+      } catch {}
+      return null;
+    };
+
     const isCurrentVideoFinished = (): boolean => {
       if (findVisibleZhihuishuCaptchaDialog(doc) || findVisiblePopupTestDialog(doc)) {
         return false;
@@ -2497,10 +2527,19 @@ export const playZhihuishuVideoTask = async (
       // -1 表示无法判断（无视频/时长未知）
       const vidProgress = vidDur > 0 ? vidCur / vidDur : -1;
 
+      // 记录本次判定命中的是哪个分支，便于排查"ended=false 却判完成"这类问题
+      let finishBranch = '';
+
       // 1) 权威判据：视频自身确实播完。这一条不受目录高亮是否滞后影响。
       if (vid) {
-        if (vid.ended) return true;
-        if (vidDur > 0 && vidCur >= vidDur - 1) return true;
+        if (vid.ended) {
+          finishBranch = 'video.ended';
+        } else if (vidDur > 0 && vidCur >= vidDur - 1) {
+          finishBranch = 'video.nearEnd';
+        }
+        if (finishBranch) {
+          return recordFinishBranch(finishBranch, vidDur, vidCur) ?? true;
+        }
       }
 
       // 2) 目录勾选/完成标记只是**代理信号**，必须校验其可信度。
@@ -2537,7 +2576,7 @@ export const playZhihuishuVideoTask = async (
             '.finish-icon, .time_icofinish, .fl.time_icofinish, .finish, .icon-finish, [class*="icofinish"], [class*="finish-icon"]'
           );
           if (finishIcon && !isElementOrAncestorHidden(finishIcon, doc)) {
-            return true;
+            return recordFinishBranch('currentPlay-finishIcon') ?? true;
           }
         }
       }
@@ -2546,7 +2585,7 @@ export const playZhihuishuVideoTask = async (
       if (activeEl) {
         const { stale, downgraded } = describeActive(activeEl);
         if (!stale && !downgraded && isAiLessonItemFinished(activeEl, doc, { ignoreSessionCache: true })) {
-          return true;
+          return recordFinishBranch('activeEl-finishedMark') ?? true;
         }
         if (
           startedActiveEl === activeEl &&
@@ -2557,7 +2596,7 @@ export const playZhihuishuVideoTask = async (
         ) {
           const curFingerprint = getLessonIconFingerprint(activeEl);
           if (curFingerprint && curFingerprint !== startedIconFingerprint) {
-            return true;
+            return recordFinishBranch('activeEl-iconFingerprint') ?? true;
           }
         }
       }

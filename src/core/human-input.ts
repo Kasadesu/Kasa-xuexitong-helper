@@ -278,6 +278,18 @@ export const clickLikeHuman = async (
   // 非真实 DOM（单测 mock）或元素不支持事件派发 → 保持旧行为
   if (!isRealBrowserDom(el) || !canDispatch(el)) {
     lastClickMode = 'fallback-nodom';
+    // 降级路径也要写样本，否则日志恒显示"未捕获到 click"，
+    // 会掩盖"其实走了降级"这个真实原因。
+    scriptClickSample = {
+      ts: Date.now(),
+      isTrusted: false,
+      clientX: 0,
+      clientY: 0,
+      hadPointerChain: false,
+      pressDurationMs: null,
+      pageHidden: false,
+      targetDesc: `${describeEl(el)}(降级:非可派发环境)`
+    };
     try {
       (el as any).click?.();
     } catch {
@@ -314,6 +326,17 @@ export const clickLikeHuman = async (
   if (!rect || rect.width <= 0 || rect.height <= 0) {
     // 无法取到真实几何（隐藏/未布局）→ 原生兜底，避免派发到 (0,0)
     lastClickMode = 'fallback-norect';
+    const r = rect ? `${Math.round(rect.width)}x${Math.round(rect.height)}` : 'null';
+    scriptClickSample = {
+      ts: Date.now(),
+      isTrusted: false,
+      clientX: rect ? Math.round(rect.left) : 0,
+      clientY: rect ? Math.round(rect.top) : 0,
+      hadPointerChain: false,
+      pressDurationMs: null,
+      pageHidden: isPageHidden((el as any)?.ownerDocument),
+      targetDesc: `${describeEl(el)}(降级:无有效几何 矩形=${r})`
+    };
     try {
       (el as any).click?.();
     } catch {
