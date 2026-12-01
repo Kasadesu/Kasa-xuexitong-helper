@@ -28392,6 +28392,31 @@ input:checked + .toggle-slider:before {
 	var CHAPTER_PREFIX_ONLY_RE = /^\s*(?:第\s*[零一二三四五六七八九十百千0-9]+\s*[章单元篇部分]|Chapter\s*\d+|Unit\s*\d+)\s*[:：]?$/i;
 	var AI_LESSON_NUMBER_RE = /^\s*\d+(?:\.\d+)+(?![\d.])\s*\S+/;
 	var AI_LESSON_CN_RE = /^\s*第\s*[零一二三四五六七八九十百千0-9]+\s*[节讲课](?:\s*[:：.\-—\s]|$)/;
+	var getLessonNumberToken = (raw) => {
+		const m = (raw || "").trim().match(/^(\d+(?:\.\d+)+)(?![\d.])/);
+		return m ? m[1] : "";
+	};
+	var getNumberDepth = (token) => token ? token.split(".").length : 0;
+	var dropChapterLevelItems = (items) => {
+		if (items.length < 2) return items;
+		const numbered = items.map((el) => ({
+			el,
+			token: getLessonNumberToken(getNormalizedText(el))
+		})).filter((x) => !!x.token);
+		if (numbered.length < 2) return items;
+		const tokens = numbered.map((x) => x.token);
+		const isChapterLevel = (token) => {
+			const depth = getNumberDepth(token);
+			return tokens.some((other) => {
+				if (other === token) return false;
+				return getNumberDepth(other) > depth && other.startsWith(token + ".");
+			});
+		};
+		const dropped = new Set();
+		for (const x of numbered) if (isChapterLevel(x.token)) dropped.add(x.el);
+		if (dropped.size === 0) return items;
+		return items.filter((el) => !dropped.has(el));
+	};
 	var NON_VIDEO_ITEM_RE = /^\s*(?:\d+(?:\.\d+)*\s*)?(?:章节|单元|随堂|课后|阶段|综合|期末|期中|课程)?(?:测试|测验|小测|自测|作业|考试|讨论|主题讨论|问卷|答疑|阅读|课件|文档|资料|拓展阅读|参考资料)(?:\s*[一二三四五六七八九十\d]+)?\s*$/i;
 	var NAV_OR_HOME_ITEM_RE = /^\s*(?:首页|主页|主界面|返回|返回首页|返回主页|返回课程|返回学习|课程首页|课程主页|我的课程|学习中心|课程详情|课程目录|目录|知识图谱|图谱|AI学伴|智能体|AI互动室|互动室|成绩|学习成绩|学习进度|公告|课程公告|通知|讨论区|问答|笔记|个人中心|退出|退出登录|登录|帮助|设置|反馈)\s*$/i;
 	var NAV_BACK_PREFIX_RE = /^(?:返回|回到)(?:首页|主页|主界面|课程|上一页|列表|学习中心)/;
@@ -29329,9 +29354,9 @@ input:checked + .toggle-slider:before {
 		if (topScopes.length > 0) {
 			const scopedItems = [];
 			for (const scope of topScopes) for (const item of scanRoot(scope)) if (!scopedItems.includes(item)) scopedItems.push(item);
-			if (scopedItems.length > 0) return scopedItems;
+			if (scopedItems.length > 0) return dropChapterLevelItems(scopedItems);
 		}
-		return scanRoot(doc);
+		return dropChapterLevelItems(scanRoot(doc));
 	};
 	var findCurrentZhihuishuPlayElement = (doc) => {
 		if (!doc || typeof doc.querySelector !== "function") return null;
@@ -29351,6 +29376,7 @@ input:checked + .toggle-slider:before {
 		const pCls = getElementClassString(parent);
 		if (!/(?:^|\s)chapter-item(?:\s|$)/.test(pCls)) return null;
 		if (parent === el) return null;
+		if ((getNormalizedText(parent).match(/\d+(?:\.\d+)+(?![\d.])/g) ?? []).length > 1) return null;
 		return isSafeLessonClickTarget(parent, doc) ? parent : null;
 	};
 	var findNextZhihuishuVideoItem = (doc) => {
@@ -29818,6 +29844,9 @@ input:checked + .toggle-slider:before {
 									return `${i}${isAiLessonItemFinished(it, doc) ? "✓" : "·"}${t}`;
 								}).join(" | ");
 								if (preview) store.addLog(`[切集诊断] 候选前5: ${preview}`, "info");
+								const targetText = getNormalizedText(nextItem);
+								const targetToken = getLessonNumberToken(targetText);
+								store.addLog(`[切集诊断] 目标编号="${targetToken || "(无)"}" 段数=${getNumberDepth(targetToken)} 文本="${targetText.replace(/\s+/g, " ").slice(0, 40)}"`, "info");
 								store.addLog(`[环境诊断] ${describeDomEnvironment(nextItem)}`, "info");
 								try {
 									store.addLog(`[目标诊断] ${await diagnoseClickTarget(nextItem)}`, "info");
