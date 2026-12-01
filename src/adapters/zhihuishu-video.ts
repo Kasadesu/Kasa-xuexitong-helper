@@ -1466,8 +1466,17 @@ export const solveZhihuishuPopupTest = async (
   const initialDialog = findVisiblePopupTestDialog(doc);
   if (!initialDialog) return false;
 
-  const reactionDelay = timing?.reactionDelayMs ?? (1500 + Math.random() * 2500);
-  store.addLog('检测到智慧树随堂弹题，正在模拟阅读题目...', 'info');
+  // 快速模式：跳过 AI 求解与拟人延时，每题直接选第一项并提交。
+  // 适用于随堂弹题不计入成绩、任意作答即可通过的课程。
+  const fastMode = store.config.popupQuizFastMode === true;
+
+  const reactionDelay = fastMode ? 0 : (timing?.reactionDelayMs ?? (1500 + Math.random() * 2500));
+  store.addLog(
+    fastMode
+      ? '检测到智慧树随堂弹题，快速模式下直接作答...'
+      : '检测到智慧树随堂弹题，正在模拟阅读题目...',
+    'info'
+  );
 
   if (reactionDelay > 0) {
     try {
@@ -1485,7 +1494,7 @@ export const solveZhihuishuPopupTest = async (
     (tab) => !isElementOrAncestorHidden(tab, doc)
   );
   const totalTabs = tabItems.length > 0 ? Math.min(tabItems.length, 10) : 1;
-  const clickIntervalMs = timing ? 20 : 250;
+  const clickIntervalMs = fastMode ? 10 : timing ? 20 : 250;
 
   for (let qIdx = 0; qIdx < totalTabs; qIdx++) {
     if (!isCurrent() || signal.aborted) return false;
@@ -1537,7 +1546,7 @@ export const solveZhihuishuPopupTest = async (
       };
 
       let answers: string[] = [];
-      if (store.config.aiApiKey.trim()) {
+      if (!fastMode && store.config.aiApiKey.trim()) {
         try {
           answers = await queryAiAnswer(questionObj, '智慧树视频随堂弹题', signal);
         } catch {
@@ -1546,7 +1555,7 @@ export const solveZhihuishuPopupTest = async (
         if (!isCurrent() || signal.aborted) return false;
       }
 
-      if (!answers || answers.length === 0) {
+      if ((!answers || answers.length === 0) && !fastMode) {
         answers = matchFallbackAnswer(
           cleanTitle || rawTitle,
           parsedOptions.map((o) => o.rawText),
@@ -1641,7 +1650,7 @@ export const solveZhihuishuPopupTest = async (
     }
   }
 
-  const closeDelay = timing?.closeDelayMs ?? (800 + Math.random() * 700);
+  const closeDelay = fastMode ? 0 : (timing?.closeDelayMs ?? (800 + Math.random() * 700));
   if (closeDelay > 0) {
     try {
       await sleep(closeDelay, signal);
@@ -1653,7 +1662,7 @@ export const solveZhihuishuPopupTest = async (
 
   const dialogToClose = findVisiblePopupTestDialog(doc) || activeDialog;
   const primaryBtn = findPopupCloseButton(dialogToClose, doc, { postSubmit: false });
-  const verifyCloseDelay = timing?.verifyCloseDelayMs ?? 350;
+  const verifyCloseDelay = fastMode ? 60 : (timing?.verifyCloseDelayMs ?? 350);
   if (primaryBtn) {
     recordZhihuishuFlightEvent('点击随堂弹题主按钮', describeClickTarget(primaryBtn), doc);
     const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || '').replace(/\s+/g, '');
