@@ -58,7 +58,6 @@
 			fill: true,
 			essay: true
 		},
-		popupQuizFastMode: false,
 		panelMinimized: false,
 		panelPosition: {
 			x: typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth - 340 : 1e3,
@@ -2806,16 +2805,6 @@ input:checked + .toggle-slider:before {
 
         <div class="setting-item">
           <div class="setting-label">
-            <span>随堂弹题快速模式（不等 AI，直接作答）</span>
-            <label class="toggle-switch">
-              <input type="checkbox" id="cfg-popup-fast" ${cfg.popupQuizFastMode ? "checked" : ""}>
-              <span class="toggle-slider"></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="setting-item">
-          <div class="setting-label">
             <span>AI 服务提供商</span>
           </div>
           <select class="setting-select" id="cfg-provider">
@@ -2993,11 +2982,6 @@ input:checked + .toggle-slider:before {
 			autoSubmitCheck?.addEventListener("change", () => {
 				store.updateConfig({ autoSubmitWork: autoSubmitCheck.checked });
 			});
-			const popupFastCheck = tabContent.querySelector("#cfg-popup-fast");
-			popupFastCheck?.addEventListener("change", () => {
-				store.updateConfig({ popupQuizFastMode: popupFastCheck.checked });
-				store.addLog(popupFastCheck.checked ? "已开启随堂弹题快速模式：不再调用 AI，直接选第一项作答" : "已关闭随堂弹题快速模式：恢复 AI 求解", "info");
-			});
 			const providerSelect = tabContent.querySelector("#cfg-provider");
 			providerSelect?.addEventListener("change", () => {
 				const provider = providerSelect.value;
@@ -3094,11 +3078,9 @@ input:checked + .toggle-slider:before {
 					fill: typeFill ? typeFill.checked : store.config.enabledQuestionTypes?.fill !== false,
 					essay: typeEssay ? typeEssay.checked : store.config.enabledQuestionTypes?.essay !== false
 				};
-				const popupFast = popupFastCheck ? popupFastCheck.checked : Boolean(store.config.popupQuizFastMode);
 				store.updateConfig({
 					autoNextChapter: nextChapter,
 					autoSubmitWork: autoSubmit,
-					popupQuizFastMode: popupFast,
 					aiProvider: provider,
 					aiApiKey: apiKey,
 					aiBaseUrl: baseUrl,
@@ -3781,18 +3763,16 @@ input:checked + .toggle-slider:before {
 		await waitCheck(options.checkDelayMs ?? 120);
 		if (check()) return modeAfterHuman === "human" ? "human" : "human-then-native";
 		if (options.allowNativeFallback === false) return modeAfterHuman === "human" ? "human" : "none";
-		if (!isRealBrowserDom(el)) return modeAfterHuman === "human" ? "human" : "none";
-		lastClickMode = "fallback-verify";
-		try {
-			el.click?.();
-		} catch {}
-		await waitCheck(options.checkDelayMs ?? 120);
-		if (check()) return "human-then-native";
-		try {
-			el.click?.();
-		} catch {}
-		await waitCheck(options.checkDelayMs ?? 120);
-		return check() ? "native" : "native";
+		const maxAttempts = Math.max(1, options.maxNativeAttempts ?? 2);
+		for (let attempt = 0; attempt < maxAttempts; attempt++) {
+			lastClickMode = "fallback-verify";
+			try {
+				el.click?.();
+			} catch {}
+			await waitCheck(options.checkDelayMs ?? 120);
+			if (check()) return attempt === 0 ? "human-then-native" : "native";
+		}
+		return "native";
 	};
 	var clickLikeHumanSync = (el) => {
 		if (!el) return false;
@@ -29019,7 +28999,7 @@ input:checked + .toggle-slider:before {
 	};
 	var solveZhihuishuPopupTest = async (doc, signal, isCurrent, timing) => {
 		if (!findVisiblePopupTestDialog(doc)) return false;
-		const fastMode = store.config.popupQuizFastMode === true;
+		const fastMode = isRealBrowserDom();
 		const reactionDelay = fastMode ? 0 : timing?.reactionDelayMs ?? 1500 + Math.random() * 2500;
 		store.addLog(fastMode ? "检测到智慧树随堂弹题，快速模式下直接作答..." : "检测到智慧树随堂弹题，正在模拟阅读题目...", "info");
 		if (reactionDelay > 0) try {
@@ -29064,8 +29044,9 @@ input:checked + .toggle-slider:before {
 					options: parsedOptions.map((o) => o.rawText),
 					status: "searching"
 				};
+				const shouldSolve = !fastMode && store.config.aiApiKey.trim();
 				let answers = [];
-				if (!fastMode && store.config.aiApiKey.trim()) {
+				if (shouldSolve) {
 					try {
 						answers = await queryAiAnswer(questionObj, "智慧树视频随堂弹题", signal);
 					} catch {
@@ -29086,7 +29067,8 @@ input:checked + .toggle-slider:before {
 								signal,
 								scrollIntoView: false,
 								verify: () => isPopupOptionSelected(optItem.el),
-								checkDelayMs: 120
+								checkDelayMs: 120,
+								maxNativeAttempts: 1
 							});
 							try {
 								await sleep(50, signal);
@@ -29099,7 +29081,8 @@ input:checked + .toggle-slider:before {
 									signal,
 									scrollIntoView: false,
 									verify: () => isPopupOptionSelected(optItem.el),
-									checkDelayMs: 120
+									checkDelayMs: 120,
+									maxNativeAttempts: 1
 								});
 								try {
 									await sleep(50, signal);
@@ -29113,7 +29096,8 @@ input:checked + .toggle-slider:before {
 								signal,
 								scrollIntoView: false,
 								verify: () => isPopupOptionSelected(optItem.el),
-								checkDelayMs: 120
+								checkDelayMs: 120,
+								maxNativeAttempts: 1
 							});
 							await Promise.resolve();
 							if (!isPopupOptionSelected(optItem.el) && optItem.clickableEl !== optItem.el) {
@@ -29121,7 +29105,8 @@ input:checked + .toggle-slider:before {
 									signal,
 									scrollIntoView: false,
 									verify: () => isPopupOptionSelected(optItem.el),
-									checkDelayMs: 120
+									checkDelayMs: 120,
+									maxNativeAttempts: 1
 								});
 								await Promise.resolve();
 							}
