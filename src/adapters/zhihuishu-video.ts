@@ -342,6 +342,50 @@ const CHAPTER_PREFIX_ONLY_RE =
   /^\s*(?:第\s*[零一二三四五六七八九十百千0-9]+\s*[章单元篇部分]|Chapter\s*\d+|Unit\s*\d+)\s*[:：]?$/i;
 const AI_LESSON_NUMBER_RE = /^\s*\d+(?:\.\d+)+(?![\d.])\s*\S+/;
 const AI_LESSON_CN_RE = /^\s*第\s*[零一二三四五六七八九十百千0-9]+\s*[节讲课](?:\s*[:：.\-—\s]|$)/;
+
+/** 提取课时文本开头的编号（如 "5.3.1 xxx" → "5.3.1"），无编号返回 '' */
+const getLessonNumberToken = (raw: string): string => {
+  const m = (raw || '').trim().match(/^(\d+(?:\.\d+)+)(?![\d.])/);
+  return m ? m[1] : '';
+};
+
+/** 编号的段数：5.3 → 2，5.3.1 → 3 */
+const getNumberDepth = (token: string): number => (token ? token.split('.').length : 0);
+
+/**
+ * 从一批候选中剔除「章级标题」。
+ *
+ * 智慧树目录里章与小节都写成 "5.3 分类模型" / "5.3.1 分类模型-理论部分"，
+ * 单条正则无法区分。这里用数据自身的关系推断层级：
+ * 若某编号是其他编号的**前缀**且段数更少（如 5.3 之于 5.3.1），
+ * 则它只是章节标题，点它只展开/折叠而不会切课。
+ *
+ * 保护：只有当确实存在更深编号时才剔除，
+ * 因此纯两段编号（5.1 / 5.2）的课程不受影响。
+ */
+const dropChapterLevelItems = (items: HTMLElement[]): HTMLElement[] => {
+  if (items.length < 2) return items;
+  const numbered = items
+    .map((el) => ({ el, token: getLessonNumberToken(getNormalizedText(el)) }))
+    .filter((x) => !!x.token);
+  if (numbered.length < 2) return items;
+
+  const tokens = numbered.map((x) => x.token);
+  const isChapterLevel = (token: string): boolean => {
+    const depth = getNumberDepth(token);
+    return tokens.some((other) => {
+      if (other === token) return false;
+      return getNumberDepth(other) > depth && other.startsWith(token + '.');
+    });
+  };
+
+  const dropped = new Set<HTMLElement>();
+  for (const x of numbered) {
+    if (isChapterLevel(x.token)) dropped.add(x.el);
+  }
+  if (dropped.size === 0) return items;
+  return items.filter((el) => !dropped.has(el));
+};
 const NON_VIDEO_ITEM_RE =
   /^\s*(?:\d+(?:\.\d+)*\s*)?(?:章节|单元|随堂|课后|阶段|综合|期末|期中|课程)?(?:测试|测验|小测|自测|作业|考试|讨论|主题讨论|问卷|答疑|阅读|课件|文档|资料|拓展阅读|参考资料)(?:\s*[一二三四五六七八九十\d]+)?\s*$/i;
 const NAV_OR_HOME_ITEM_RE =
@@ -1991,10 +2035,10 @@ export const findZhihuishuAiLessonItems = (doc: Document): HTMLElement[] => {
         if (!scopedItems.includes(item)) scopedItems.push(item);
       }
     }
-    if (scopedItems.length > 0) return scopedItems;
+    if (scopedItems.length > 0) return dropChapterLevelItems(scopedItems);
   }
 
-  return scanRoot(doc);
+  return dropChapterLevelItems(scanRoot(doc));
 };
 
 const findCurrentZhihuishuPlayElement = (doc: Document): HTMLElement | null => {
@@ -2010,17 +2054,6 @@ const findCurrentZhihuishuPlayElement = (doc: Document): HTMLElement | null => {
   return activeIdx >= 0 ? aiItems[activeIdx] : null;
 };
 
-/**
- * 把"课时文本节点"上移到真正绑定了点击处理器的容器。
- *
- * 实测智慧树新版目录的 DOM 结构是：
- *   div.chapter-item[.current] > div.item-box > (img.finish-icon | div.item-num | div.item-name)
- * 其中 .item-box 自身**没有任何监听器**，click 处理器挂在父级 div.chapter-item 上。
- *
- * 点带处理器的元素比点子元素更可靠：部分实现会在处理器里比较
- * e.target / e.currentTarget，或依赖 currentTarget 推导课时数据，
- * 直接点子元素会被静默忽略。
- */
 /**
  * 求"备用点击宿主"：课时项自身的父级容器（如 .chapter-item）。
  *
@@ -2041,6 +2074,14 @@ const resolveAlternateClickHost = (el: HTMLElement | null, doc: Document): HTMLE
   const pCls = getElementClassString(parent);
   if (!/(?:^|\s)chapter-item(?:\s|$)/.test(pCls)) return null;
   if (parent === el) return null;
+
+  // 防止上移到"章节级容器"：若父容器文本里含多个课时编号
+  // （如 "5.3 分类模型 5.3.1 ... 5.3.2 ..."），说明它包着整章，
+  // 点它只会折叠/展开，不会切课。
+  const parentText = getNormalizedText(parent);
+  const numberTokens = parentText.match(/\d+(?:\.\d+)+(?![\d.])/g) ?? [];
+  if (numberTokens.length > 1) return null;
+
   return isSafeLessonClickTarget(parent, doc) ? parent : null;
 };
 
@@ -2816,6 +2857,13 @@ export const playZhihuishuVideoTask = async (
                 })
                 .join(' | ');
               if (preview) store.addLog(`[切集诊断] 候选前5: ${preview}`, 'info');
+              // 目标编号段数：用于确认没把"章"当成"课时"
+              const targetText = getNormalizedText(nextItem);
+              const targetToken = getLessonNumberToken(targetText);
+              store.addLog(
+                `[切集诊断] 目标编号="${targetToken || '(无)'}" 段数=${getNumberDepth(targetToken)} 文本="${targetText.replace(/\s+/g, ' ').slice(0, 40)}"`,
+                'info'
+              );
               store.addLog(`[环境诊断] ${describeDomEnvironment(nextItem)}`, 'info');
               // 目标结构诊断：判断点击为何可能不被组件响应
               try {
