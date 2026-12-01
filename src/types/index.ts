@@ -30,14 +30,6 @@ export interface AppConfig {
   cachedModelList?: string[];
   cachedModelItems?: RemoteModelItem[];
   enabledQuestionTypes?: EnabledQuestionTypes;
-  /**
-   * 随堂弹题快速模式：跳过 AI 求解与拟人延时，直接选第一个选项并提交。
-   *
-   * 适用于"随堂弹题不计入成绩、任意作答即可通过"的场景。
-   * 开启后会显著缩短弹题耗时，但答案不具备正确性——请确认课程
-   * 的随堂弹题确实不影响成绩后再启用。
-   */
-  popupQuizFastMode?: boolean;
   panelMinimized: boolean;
   panelPosition: { x: number; y: number };
 }

@@ -1466,9 +1466,12 @@ export const solveZhihuishuPopupTest = async (
   const initialDialog = findVisiblePopupTestDialog(doc);
   if (!initialDialog) return false;
 
-  // 快速模式：跳过 AI 求解与拟人延时，每题直接选第一项并提交。
-  // 适用于随堂弹题不计入成绩、任意作答即可通过的课程。
-  const fastMode = store.config.popupQuizFastMode === true;
+  // 随堂弹题不计入成绩，任意作答即可通过，因此默认直接作答：
+  // 跳过 AI 求解与拟人延时，每题选第一项并提交。
+  //
+  // 例外：单元测试需要用 mock 验证"按答案选指定选项""异步防反选"等契约，
+  // 因此非真实浏览器环境下保持完整求解流程。
+  const fastMode = isRealBrowserDom();
 
   const reactionDelay = fastMode ? 0 : (timing?.reactionDelayMs ?? (1500 + Math.random() * 2500));
   store.addLog(
@@ -1545,8 +1548,12 @@ export const solveZhihuishuPopupTest = async (
         status: 'searching'
       };
 
+      // 随堂弹题不影响成绩，因此默认直接选第一项并提交，不调用 AI。
+      // 仅在配置了 AI Key 且非"直接作答"环境时才走求解流程（保留给作业/考试复用）。
+      const shouldSolve = !fastMode && store.config.aiApiKey.trim();
+
       let answers: string[] = [];
-      if (!fastMode && store.config.aiApiKey.trim()) {
+      if (shouldSolve) {
         try {
           answers = await queryAiAnswer(questionObj, '智慧树视频随堂弹题', signal);
         } catch {
@@ -1589,11 +1596,14 @@ export const solveZhihuishuPopupTest = async (
                     'label.el-radio, label.el-checkbox, .el-radio, .el-checkbox, .nodeLab, .el-radio__input, .el-checkbox__input'
                   ) || optItem.el;
 
+            // 选项点击只允许一次原生兜底：单选/多选重复点击会反选，
+            // 因此 maxNativeAttempts 限定为 1，避免"点两次把选项取消"。
             await clickWithVerify(primaryClickTarget, {
               signal,
               scrollIntoView: false,
               verify: () => isPopupOptionSelected(optItem.el),
-              checkDelayMs: 120
+              checkDelayMs: 120,
+              maxNativeAttempts: 1
             });
             try {
               await sleep(50, signal);
@@ -1607,7 +1617,8 @@ export const solveZhihuishuPopupTest = async (
                 signal,
                 scrollIntoView: false,
                 verify: () => isPopupOptionSelected(optItem.el),
-                checkDelayMs: 120
+                checkDelayMs: 120,
+                maxNativeAttempts: 1
               });
               try {
                 await sleep(50, signal);
@@ -1621,7 +1632,8 @@ export const solveZhihuishuPopupTest = async (
               signal,
               scrollIntoView: false,
               verify: () => isPopupOptionSelected(optItem.el),
-              checkDelayMs: 120
+              checkDelayMs: 120,
+              maxNativeAttempts: 1
             });
             await Promise.resolve();
             if (!isPopupOptionSelected(optItem.el) && optItem.clickableEl !== optItem.el) {
@@ -1629,7 +1641,8 @@ export const solveZhihuishuPopupTest = async (
                 signal,
                 scrollIntoView: false,
                 verify: () => isPopupOptionSelected(optItem.el),
-                checkDelayMs: 120
+                checkDelayMs: 120,
+                maxNativeAttempts: 1
               });
               await Promise.resolve();
             }

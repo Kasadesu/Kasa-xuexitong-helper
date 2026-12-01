@@ -379,16 +379,6 @@ export class FloatingCard extends HTMLElement {
 
         <div class="setting-item">
           <div class="setting-label">
-            <span>随堂弹题快速模式（不等 AI，直接作答）</span>
-            <label class="toggle-switch">
-              <input type="checkbox" id="cfg-popup-fast" ${cfg.popupQuizFastMode ? 'checked' : ''}>
-              <span class="toggle-slider"></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="setting-item">
-          <div class="setting-label">
             <span>AI 服务提供商</span>
           </div>
           <select class="setting-select" id="cfg-provider">
@@ -592,17 +582,6 @@ export class FloatingCard extends HTMLElement {
       store.updateConfig({ autoSubmitWork: autoSubmitCheck.checked });
     });
 
-    const popupFastCheck = tabContent.querySelector('#cfg-popup-fast') as HTMLInputElement | null;
-    popupFastCheck?.addEventListener('change', () => {
-      store.updateConfig({ popupQuizFastMode: popupFastCheck.checked });
-      store.addLog(
-        popupFastCheck.checked
-          ? '已开启随堂弹题快速模式：不再调用 AI，直接选第一项作答'
-          : '已关闭随堂弹题快速模式：恢复 AI 求解',
-        'info'
-      );
-    });
-
     const providerSelect = tabContent.querySelector('#cfg-provider') as HTMLSelectElement | null;
     providerSelect?.addEventListener('change', () => {
       const provider = providerSelect.value as AppConfig['aiProvider'];
@@ -726,12 +705,9 @@ export class FloatingCard extends HTMLElement {
         essay: typeEssay ? typeEssay.checked : (store.config.enabledQuestionTypes?.essay !== false)
       };
 
-      const popupFast = popupFastCheck ? popupFastCheck.checked : Boolean(store.config.popupQuizFastMode);
-
       store.updateConfig({
         autoNextChapter: nextChapter,
         autoSubmitWork: autoSubmit,
-        popupQuizFastMode: popupFast,
         aiProvider: provider,
         aiApiKey: apiKey,
         aiBaseUrl: baseUrl,

@@ -38,7 +38,6 @@ const DEFAULT_CONFIG: AppConfig = {
     fill: true,
     essay: true
   },
-  popupQuizFastMode: false,
   panelMinimized: false,
   panelPosition: {
     x: typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth - 340 : 1000,
