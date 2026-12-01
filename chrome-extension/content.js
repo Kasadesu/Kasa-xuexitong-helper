@@ -3256,146 +3256,6 @@ input:checked + .toggle-slider:before {
 			}, 300);
 		});
 	};
-	var playMediaTask = async (mediaType, iframe, iframeDocument, context) => {
-		return new Promise((resolve, reject) => {
-			store.addLog(`发现一个${mediaType === "video" ? "视频" : "音频"}任务点，正在初始化`, "info");
-			let settled = false;
-			let isStarted = false;
-			let mediaElement = null;
-			let checkInterval;
-			const formatTime = (secs) => {
-				if (!secs || isNaN(secs)) return "00:00";
-				return `${Math.floor(secs / 60).toString().padStart(2, "0")}:${Math.floor(secs % 60).toString().padStart(2, "0")}`;
-			};
-			const onTimeUpdate = () => {
-				if (!mediaElement) return;
-				const cur = mediaElement.currentTime || 0;
-				const dur = mediaElement.duration || 0;
-				const pct = dur > 0 ? Math.min(100, cur / dur * 100) : 0;
-				store.updateProgress({
-					title: mediaType === "video" ? "视频播放任务点" : "音频播放任务点",
-					percent: Math.round(pct * 10) / 10,
-					currentTime: formatTime(cur),
-					duration: formatTime(dur),
-					status: mediaElement.paused ? "paused" : "playing"
-				});
-			};
-			const cleanup = () => {
-				clearInterval(checkInterval);
-				if (mediaElement) {
-					mediaElement.removeEventListener("timeupdate", onTimeUpdate);
-					mediaElement.removeEventListener("pause", onPause);
-					mediaElement.removeEventListener("ended", onEnded);
-				}
-				context.signal.removeEventListener("abort", onAbort);
-			};
-			const finish = () => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				store.updateProgress({
-					percent: 100,
-					status: "finished"
-				});
-				try {
-					mediaElement?.pause();
-				} catch {}
-				resolve();
-			};
-			const fail = (error) => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				reject(error);
-			};
-			const onAbort = () => finish();
-			const onPause = async () => {
-				if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
-				const jitterDelay = getHumanJitterDelay(store.config.randomDelayBase, store.config.randomDelayJitter);
-				store.addLog(`检测到媒体被暂停，将在 ${(jitterDelay / 1e3).toFixed(1)} 秒后自动恢复播放`, "warning");
-				try {
-					await sleep(jitterDelay, context.signal);
-				} catch {
-					return finish();
-				}
-				if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
-				try {
-					await mediaElement?.play();
-				} catch (e) {
-					fail(e);
-				}
-			};
-			const onEnded = () => {
-				if (context.isCurrent()) store.addLog(`${mediaType === "video" ? "视频" : "音频"}播放完毕，等待后台状态入库`, "info");
-				finish();
-			};
-			context.signal.addEventListener("abort", onAbort, { once: true });
-			checkInterval = window.setInterval(async () => {
-				if (settled) return;
-				if (!context.isCurrent()) return finish();
-				if (isFinishedTask(iframe)) {
-					store.addLog(`${mediaType === "video" ? "视频" : "音频"}任务点官方确认完成`, "success");
-					return finish();
-				}
-				if (!isStarted) {
-					mediaElement = iframeDocument.querySelector(mediaType);
-					if (mediaElement) {
-						if (mediaElement.duration > 0 && mediaElement.currentTime >= mediaElement.duration - 1) {
-							store.addLog(`${mediaType === "video" ? "视频" : "音频"}媒体已处于完播状态`, "success");
-							return finish();
-						}
-						isStarted = true;
-						try {
-							mediaElement.playbackRate = 1;
-							mediaElement.muted = true;
-							store.addLog("启动 1.0x 原速静音播放，已就绪", "info");
-							await mediaElement.play();
-							if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
-							mediaElement.addEventListener("timeupdate", onTimeUpdate);
-							mediaElement.addEventListener("pause", onPause);
-							mediaElement.addEventListener("ended", onEnded);
-							if (mediaElement.ended) onEnded();
-						} catch (err) {
-							store.addLog(`自动播放被浏览器策略限制，将在重试: ${String(err)}`, "warning");
-							isStarted = false;
-						}
-					}
-				} else if (mediaElement) {
-					if (mediaElement.duration > 0 && mediaElement.currentTime >= mediaElement.duration - 1) {
-						store.addLog(`${mediaType === "video" ? "视频" : "音频"}媒体已处于完播状态`, "success");
-						return finish();
-					}
-				}
-			}, 1500);
-			if (!context.isCurrent()) finish();
-		});
-	};
-	var readDocumentTask = async (iframeWindow, context) => {
-		store.addLog("发现文档/课件任务点，开始自动浏览", "info");
-		const doc = iframeWindow.document;
-		const viewerFrame = doc.querySelector("#panView");
-		const targetDoc = viewerFrame?.contentDocument || doc;
-		const targetWin = viewerFrame?.contentWindow || iframeWindow;
-		const scrollDown = () => {
-			try {
-				const scrollHeight = Math.max(targetDoc.body?.scrollHeight || 0, targetDoc.documentElement?.scrollHeight || 0);
-				targetWin.scrollTo({
-					top: scrollHeight,
-					behavior: "smooth"
-				});
-			} catch {}
-		};
-		scrollDown();
-		const delayMs = Math.max(4e3, getHumanJitterDelay(store.config.randomDelayBase, store.config.randomDelayJitter));
-		try {
-			await sleep(delayMs, context.signal);
-		} catch {
-			return;
-		}
-		if (!context.isCurrent()) return;
-		scrollDown();
-		store.addLog("文档阅读完成", "success");
-	};
 	var randBetween = (min, max) => min + Math.random() * (max - min);
 	var getWindowOf = (el) => {
 		try {
@@ -3928,6 +3788,310 @@ input:checked + .toggle-slider:before {
 		return `isTrusted=${s.isTrusted} 坐标=(${s.clientX},${s.clientY}) 事件链=${s.hadPointerChain ? "完整" : "缺失"} 按压=${press} 后台=${s.pageHidden} 目标=${s.targetDesc}`;
 	};
 	var formatLastClickSample = () => formatClickSample(scriptClickSample);
+	var switchedVideos = new WeakSet();
+	var lastFailureLogged = "";
+	var getVideojs = (el) => {
+		try {
+			const win = el?.ownerDocument?.defaultView;
+			if (win && win.videojs) return win.videojs;
+		} catch {}
+		try {
+			const g = globalThis;
+			if (g?.videojs) return g.videojs;
+		} catch {}
+		return null;
+	};
+	var getHlsInstance = (player) => {
+		let tech = null;
+		try {
+			tech = typeof player?.tech === "function" ? player.tech(true) : player?.tech;
+		} catch {
+			tech = null;
+		}
+		try {
+			const hls = tech?.hls || tech?.vhs || null;
+			if (hls) return hls;
+		} catch {}
+		try {
+			const hls = player?.hls || player?.vhs || null;
+			if (hls) return hls;
+		} catch {}
+		return null;
+	};
+	var getPlayerCandidates = (el) => {
+		const list = [];
+		const push = (p) => {
+			if (p && !list.includes(p)) list.push(p);
+		};
+		try {
+			const vjs = getVideojs(el);
+			if (vjs) {
+				try {
+					if (typeof vjs.getPlayer === "function") {
+						push(vjs.getPlayer("vjs_container"));
+						push(vjs.getPlayer());
+					}
+				} catch {}
+				try {
+					const players = vjs.players;
+					if (players && typeof players === "object") for (const k of Object.keys(players)) push(players[k]);
+				} catch {}
+			}
+		} catch {}
+		try {
+			push(el.player);
+		} catch {}
+		return list;
+	};
+	var pickLowestLevel = (levels) => {
+		let best = null;
+		for (let i = 0; i < levels.length; i++) {
+			const lv = levels[i] || {};
+			const height = Number(lv.height) || 0;
+			const bitrate = Number(lv.bitrate) || 0;
+			const score = height > 0 ? height : bitrate;
+			if (score <= 0) continue;
+			if (!best || score < best.score) best = {
+				index: i,
+				height: height > 0 ? height : null,
+				score
+			};
+		}
+		return best ? {
+			index: best.index,
+			height: best.height
+		} : null;
+	};
+	var switchToLowestQuality = (videoEl) => {
+		const empty = {
+			ok: false,
+			height: null,
+			levelCount: 0
+		};
+		if (!videoEl || !isRealBrowserDom(videoEl)) return {
+			...empty,
+			reason: "非真实浏览器环境"
+		};
+		if (switchedVideos.has(videoEl)) return {
+			...empty,
+			reason: "本节已处理过"
+		};
+		const players = getPlayerCandidates(videoEl);
+		if (players.length === 0) {
+			const reason = "未取得播放器实例";
+			if (lastFailureLogged !== reason) {
+				lastFailureLogged = reason;
+				store.addLog(`[画质] ${reason}，已跳过自动切换`, "info");
+			}
+			return {
+				...empty,
+				reason
+			};
+		}
+		for (const player of players) {
+			const hls = getHlsInstance(player);
+			if (!hls) continue;
+			let levels = [];
+			try {
+				levels = Array.isArray(hls.levels) ? hls.levels : [];
+			} catch {
+				levels = [];
+			}
+			if (levels.length === 0) continue;
+			const lowest = pickLowestLevel(levels);
+			if (!lowest) return {
+				ok: false,
+				height: null,
+				levelCount: levels.length,
+				reason: "码率列表无可比信息"
+			};
+			let applied = false;
+			try {
+				try {
+					hls.autoLevelEnabled = false;
+				} catch {}
+				hls.currentLevel = lowest.index;
+				applied = true;
+			} catch {
+				applied = false;
+			}
+			if (!applied) try {
+				if (typeof hls.loadLevel === "number") {
+					hls.loadLevel = lowest.index;
+					applied = true;
+				}
+			} catch {}
+			if (applied) {
+				switchedVideos.add(videoEl);
+				lastFailureLogged = "";
+				const label = lowest.height ? `${lowest.height}P` : `第 ${lowest.index + 1} 档`;
+				store.addLog(`[画质] 已切换至最低画质（${label}，共 ${levels.length} 档可选）`, "success");
+				return {
+					ok: true,
+					height: lowest.height,
+					levelCount: levels.length
+				};
+			}
+			return {
+				ok: false,
+				height: lowest.height,
+				levelCount: levels.length,
+				reason: "设置码率失败"
+			};
+		}
+		const reason = "未取得码率列表";
+		if (lastFailureLogged !== reason) {
+			lastFailureLogged = reason;
+			store.addLog(`[画质] ${reason}，已跳过自动切换`, "info");
+		}
+		return {
+			...empty,
+			reason
+		};
+	};
+	var playMediaTask = async (mediaType, iframe, iframeDocument, context) => {
+		return new Promise((resolve, reject) => {
+			store.addLog(`发现一个${mediaType === "video" ? "视频" : "音频"}任务点，正在初始化`, "info");
+			let settled = false;
+			let isStarted = false;
+			let mediaElement = null;
+			let checkInterval;
+			const formatTime = (secs) => {
+				if (!secs || isNaN(secs)) return "00:00";
+				return `${Math.floor(secs / 60).toString().padStart(2, "0")}:${Math.floor(secs % 60).toString().padStart(2, "0")}`;
+			};
+			const onTimeUpdate = () => {
+				if (!mediaElement) return;
+				const cur = mediaElement.currentTime || 0;
+				const dur = mediaElement.duration || 0;
+				const pct = dur > 0 ? Math.min(100, cur / dur * 100) : 0;
+				store.updateProgress({
+					title: mediaType === "video" ? "视频播放任务点" : "音频播放任务点",
+					percent: Math.round(pct * 10) / 10,
+					currentTime: formatTime(cur),
+					duration: formatTime(dur),
+					status: mediaElement.paused ? "paused" : "playing"
+				});
+			};
+			const cleanup = () => {
+				clearInterval(checkInterval);
+				if (mediaElement) {
+					mediaElement.removeEventListener("timeupdate", onTimeUpdate);
+					mediaElement.removeEventListener("pause", onPause);
+					mediaElement.removeEventListener("ended", onEnded);
+				}
+				context.signal.removeEventListener("abort", onAbort);
+			};
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				store.updateProgress({
+					percent: 100,
+					status: "finished"
+				});
+				try {
+					mediaElement?.pause();
+				} catch {}
+				resolve();
+			};
+			const fail = (error) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				reject(error);
+			};
+			const onAbort = () => finish();
+			const onPause = async () => {
+				if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
+				const jitterDelay = getHumanJitterDelay(store.config.randomDelayBase, store.config.randomDelayJitter);
+				store.addLog(`检测到媒体被暂停，将在 ${(jitterDelay / 1e3).toFixed(1)} 秒后自动恢复播放`, "warning");
+				try {
+					await sleep(jitterDelay, context.signal);
+				} catch {
+					return finish();
+				}
+				if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
+				try {
+					await mediaElement?.play();
+				} catch (e) {
+					fail(e);
+				}
+			};
+			const onEnded = () => {
+				if (context.isCurrent()) store.addLog(`${mediaType === "video" ? "视频" : "音频"}播放完毕，等待后台状态入库`, "info");
+				finish();
+			};
+			context.signal.addEventListener("abort", onAbort, { once: true });
+			checkInterval = window.setInterval(async () => {
+				if (settled) return;
+				if (!context.isCurrent()) return finish();
+				if (isFinishedTask(iframe)) {
+					store.addLog(`${mediaType === "video" ? "视频" : "音频"}任务点官方确认完成`, "success");
+					return finish();
+				}
+				if (!isStarted) {
+					mediaElement = iframeDocument.querySelector(mediaType);
+					if (mediaElement) {
+						if (mediaElement.duration > 0 && mediaElement.currentTime >= mediaElement.duration - 1) {
+							store.addLog(`${mediaType === "video" ? "视频" : "音频"}媒体已处于完播状态`, "success");
+							return finish();
+						}
+						isStarted = true;
+						try {
+							mediaElement.playbackRate = 1;
+							mediaElement.muted = true;
+							try {
+								switchToLowestQuality(mediaElement);
+							} catch {}
+							store.addLog("启动 1.0x 原速静音播放，已就绪", "info");
+							await mediaElement.play();
+							if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
+							mediaElement.addEventListener("timeupdate", onTimeUpdate);
+							mediaElement.addEventListener("pause", onPause);
+							mediaElement.addEventListener("ended", onEnded);
+							if (mediaElement.ended) onEnded();
+						} catch (err) {
+							store.addLog(`自动播放被浏览器策略限制，将在重试: ${String(err)}`, "warning");
+							isStarted = false;
+						}
+					}
+				} else if (mediaElement) {
+					if (mediaElement.duration > 0 && mediaElement.currentTime >= mediaElement.duration - 1) {
+						store.addLog(`${mediaType === "video" ? "视频" : "音频"}媒体已处于完播状态`, "success");
+						return finish();
+					}
+				}
+			}, 1500);
+			if (!context.isCurrent()) finish();
+		});
+	};
+	var readDocumentTask = async (iframeWindow, context) => {
+		store.addLog("发现文档/课件任务点，开始自动浏览", "info");
+		const doc = iframeWindow.document;
+		const viewerFrame = doc.querySelector("#panView");
+		const targetDoc = viewerFrame?.contentDocument || doc;
+		const targetWin = viewerFrame?.contentWindow || iframeWindow;
+		const scrollDown = () => {
+			try {
+				const scrollHeight = Math.max(targetDoc.body?.scrollHeight || 0, targetDoc.documentElement?.scrollHeight || 0);
+				targetWin.scrollTo({
+					top: scrollHeight,
+					behavior: "smooth"
+				});
+			} catch {}
+		};
+		scrollDown();
+		const delayMs = Math.max(4e3, getHumanJitterDelay(store.config.randomDelayBase, store.config.randomDelayJitter));
+		try {
+			await sleep(delayMs, context.signal);
+		} catch {
+			return;
+		}
+		if (!context.isCurrent()) return;
+		scrollDown();
+		store.addLog("文档阅读完成", "success");
+	};
 	var Typr = {
 		parse: function(r) {
 			var e = function(r, e, a, t) {
@@ -30084,6 +30248,10 @@ input:checked + .toggle-slider:before {
 							startedActiveEl = findCurrentZhihuishuPlayElement(doc);
 							startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
 							lessonStartedAt = Date.now();
+							try {
+								const q = switchToLowestQuality(videoElement);
+								if (q.ok) recordZhihuishuFlightEvent("已切换最低画质", `height=${q.height ?? "?"} 档数=${q.levelCount}`, doc);
+							} catch {}
 							try {
 								videoElement.playbackRate = 1;
 								videoElement.muted = true;
