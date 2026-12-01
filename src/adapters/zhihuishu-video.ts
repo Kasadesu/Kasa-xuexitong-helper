@@ -15,6 +15,7 @@ import {
   isRealBrowserDom
 } from '../core/human-input';
 import { awaitSideEffectSlot, resetPacingState } from '../core/pacing';
+import { switchToLowestQuality } from '../core/video-quality';
 import { IframeContext, Question } from '../types';
 import { queryAiAnswer } from './ai-solver/client';
 import {
@@ -3266,6 +3267,18 @@ export const playZhihuishuVideoTask = async (
             startedActiveEl = findCurrentZhihuishuPlayElement(doc);
             startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
             lessonStartedAt = Date.now();
+
+            // 每节开始播放时切到最低画质：降低带宽占用，也减少卡顿导致的暂停
+            try {
+              const q = switchToLowestQuality(videoElement);
+              if (q.ok) {
+                recordZhihuishuFlightEvent(
+                  '已切换最低画质',
+                  `height=${q.height ?? '?'} 档数=${q.levelCount}`,
+                  doc
+                );
+              }
+            } catch {}
             try {
               // Strictly enforce 1.0x original playback rate and muted autoplay
               videoElement.playbackRate = 1.0;
