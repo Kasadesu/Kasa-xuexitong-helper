@@ -58,6 +58,7 @@
 			fill: true,
 			essay: true
 		},
+		popupQuizFastMode: false,
 		panelMinimized: false,
 		panelPosition: {
 			x: typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth - 340 : 1e3,
@@ -2805,6 +2806,16 @@ input:checked + .toggle-slider:before {
 
         <div class="setting-item">
           <div class="setting-label">
+            <span>随堂弹题快速模式（不等 AI，直接作答）</span>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-popup-fast" ${cfg.popupQuizFastMode ? "checked" : ""}>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label">
             <span>AI 服务提供商</span>
           </div>
           <select class="setting-select" id="cfg-provider">
@@ -2982,6 +2993,11 @@ input:checked + .toggle-slider:before {
 			autoSubmitCheck?.addEventListener("change", () => {
 				store.updateConfig({ autoSubmitWork: autoSubmitCheck.checked });
 			});
+			const popupFastCheck = tabContent.querySelector("#cfg-popup-fast");
+			popupFastCheck?.addEventListener("change", () => {
+				store.updateConfig({ popupQuizFastMode: popupFastCheck.checked });
+				store.addLog(popupFastCheck.checked ? "已开启随堂弹题快速模式：不再调用 AI，直接选第一项作答" : "已关闭随堂弹题快速模式：恢复 AI 求解", "info");
+			});
 			const providerSelect = tabContent.querySelector("#cfg-provider");
 			providerSelect?.addEventListener("change", () => {
 				const provider = providerSelect.value;
@@ -3078,9 +3094,11 @@ input:checked + .toggle-slider:before {
 					fill: typeFill ? typeFill.checked : store.config.enabledQuestionTypes?.fill !== false,
 					essay: typeEssay ? typeEssay.checked : store.config.enabledQuestionTypes?.essay !== false
 				};
+				const popupFast = popupFastCheck ? popupFastCheck.checked : Boolean(store.config.popupQuizFastMode);
 				store.updateConfig({
 					autoNextChapter: nextChapter,
 					autoSubmitWork: autoSubmit,
+					popupQuizFastMode: popupFast,
 					aiProvider: provider,
 					aiApiKey: apiKey,
 					aiBaseUrl: baseUrl,
@@ -29001,8 +29019,9 @@ input:checked + .toggle-slider:before {
 	};
 	var solveZhihuishuPopupTest = async (doc, signal, isCurrent, timing) => {
 		if (!findVisiblePopupTestDialog(doc)) return false;
-		const reactionDelay = timing?.reactionDelayMs ?? 1500 + Math.random() * 2500;
-		store.addLog("检测到智慧树随堂弹题，正在模拟阅读题目...", "info");
+		const fastMode = store.config.popupQuizFastMode === true;
+		const reactionDelay = fastMode ? 0 : timing?.reactionDelayMs ?? 1500 + Math.random() * 2500;
+		store.addLog(fastMode ? "检测到智慧树随堂弹题，快速模式下直接作答..." : "检测到智慧树随堂弹题，正在模拟阅读题目...", "info");
 		if (reactionDelay > 0) try {
 			await sleep(reactionDelay, signal);
 		} catch {
@@ -29013,7 +29032,7 @@ input:checked + .toggle-slider:before {
 		if (!activeDialog) return false;
 		const tabItems = Array.from(activeDialog.querySelectorAll(".topic-num-item")).filter((tab) => !isElementOrAncestorHidden(tab, doc));
 		const totalTabs = tabItems.length > 0 ? Math.min(tabItems.length, 10) : 1;
-		const clickIntervalMs = timing ? 20 : 250;
+		const clickIntervalMs = fastMode ? 10 : timing ? 20 : 250;
 		for (let qIdx = 0; qIdx < totalTabs; qIdx++) {
 			if (!isCurrent() || signal.aborted) return false;
 			if (tabItems.length > 0) {
@@ -29046,7 +29065,7 @@ input:checked + .toggle-slider:before {
 					status: "searching"
 				};
 				let answers = [];
-				if (store.config.aiApiKey.trim()) {
+				if (!fastMode && store.config.aiApiKey.trim()) {
 					try {
 						answers = await queryAiAnswer(questionObj, "智慧树视频随堂弹题", signal);
 					} catch {
@@ -29054,7 +29073,7 @@ input:checked + .toggle-slider:before {
 					}
 					if (!isCurrent() || signal.aborted) return false;
 				}
-				if (!answers || answers.length === 0) answers = matchFallbackAnswer(cleanTitle || rawTitle, parsedOptions.map((o) => o.rawText), qIdx + 1);
+				if ((!answers || answers.length === 0) && !fastMode) answers = matchFallbackAnswer(cleanTitle || rawTitle, parsedOptions.map((o) => o.rawText), qIdx + 1);
 				let matchedOptions = selectBestOptions(parsedOptions, answers, qType);
 				if (matchedOptions.length === 0) matchedOptions = [parsedOptions[0]];
 				for (const optItem of matchedOptions) {
@@ -29117,7 +29136,7 @@ input:checked + .toggle-slider:before {
 				store.addLog(`智慧树弹题第 ${qIdx + 1} 题已作答: [${matchedOptions.map((o) => o.letter).join(", ")}]`, "success");
 			}
 		}
-		const closeDelay = timing?.closeDelayMs ?? 800 + Math.random() * 700;
+		const closeDelay = fastMode ? 0 : timing?.closeDelayMs ?? 800 + Math.random() * 700;
 		if (closeDelay > 0) try {
 			await sleep(closeDelay, signal);
 		} catch {
@@ -29125,7 +29144,7 @@ input:checked + .toggle-slider:before {
 		}
 		if (!isCurrent() || signal.aborted) return false;
 		const primaryBtn = findPopupCloseButton(findVisiblePopupTestDialog(doc) || activeDialog, doc, { postSubmit: false });
-		const verifyCloseDelay = timing?.verifyCloseDelayMs ?? 350;
+		const verifyCloseDelay = fastMode ? 60 : timing?.verifyCloseDelayMs ?? 350;
 		if (primaryBtn) {
 			recordZhihuishuFlightEvent("点击随堂弹题主按钮", describeClickTarget(primaryBtn), doc);
 			const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || "").replace(/\s+/g, "");
