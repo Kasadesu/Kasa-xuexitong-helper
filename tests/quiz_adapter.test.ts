@@ -114,6 +114,12 @@ import {
 } from '../src/adapters/zhihuishu-video';
 import { ChapterScheduler } from '../src/core/scheduler';
 import { clickLikeHuman, clickWithVerify, getLastClickMode } from '../src/core/human-input';
+import {
+  pickLowestLevel,
+  switchToLowestQuality,
+  scheduleLowestQualitySwitch,
+  resetQualityState
+} from '../src/core/video-quality';
 import { PANEL_STYLES } from '../src/ui/style';
 import { parseAiResponse } from '../src/adapters/ai-solver/parser';
 import { buildAiPrompt } from '../src/adapters/ai-solver/prompt';
@@ -10143,6 +10149,194 @@ C 是温迪（风神巴巴托斯）
         (globalThis as any).document = prevDoc;
         (globalThis as any).GM_xmlhttpRequest = prevXhr;
         store.config.aiApiKey = prevKey;
+      }
+    });
+
+    it('25.19 视频自动切换最低画质：覆盖 unsafeWindow 沙箱、多播放器内核（hls/qualityLevels/vhs/resolutionSwitcher）、SPA 换源重触发与异步补检清理', async () => {
+      const prevUnsafeWindow = (globalThis as any).unsafeWindow;
+      resetQualityState();
+
+      try {
+        // 0. pickLowestLevel 基础排序（优先 height，缺失时退化 bitrate/bandwidth）
+        assert.deepEqual(
+          pickLowestLevel([
+            { height: 1080, bitrate: 3000000 },
+            { height: 720, bitrate: 1500000 },
+            { height: 360, bitrate: 500000 }
+          ]),
+          { index: 2, height: 360 }
+        );
+        assert.deepEqual(
+          pickLowestLevel([{ bandwidth: 2000000 }, { bandwidth: 400000 }, { bandwidth: 900000 }]),
+          { index: 1, height: null }
+        );
+
+        // 1. hls.js 内核 + 油猴沙箱 unsafeWindow.videojs
+        const hlsMock: any = {
+          autoLevelEnabled: true,
+          currentLevel: 0,
+          levels: [
+            { height: 1080, bitrate: 2500000 },
+            { height: 720, bitrate: 1200000 },
+            { height: 360, bitrate: 450000 }
+          ]
+        };
+        const hlsPlayer: any = {
+          tech: () => ({ hls: hlsMock })
+        };
+        (globalThis as any).unsafeWindow = {
+          videojs: {
+            getPlayer: (idOrEl: any) => (idOrEl === 'vjs_container' ? hlsPlayer : null)
+          }
+        };
+        const hlsVideo: any = {
+          id: 'vjs_container',
+          currentSrc: 'https://cdn.example.com/lesson-1.m3u8',
+          src: 'https://cdn.example.com/lesson-1.m3u8'
+        };
+        const resHls = switchToLowestQuality(hlsVideo, { forceInTest: true });
+        assert.equal(resHls.ok, true, '应通过 unsafeWindow.videojs 命中 hls.js 并切换到 360P');
+        assert.equal(resHls.engine, 'hls');
+        assert.equal(resHls.height, 360);
+        assert.equal(resHls.levelCount, 3);
+        assert.equal(hlsMock.autoLevelEnabled, false);
+        assert.equal(hlsMock.currentLevel, 2);
+
+        // 2. SPA 复用同一个 <video> 节点：同 src 幂等跳过，换 src 后自动重新切换
+        const dupRes = switchToLowestQuality(hlsVideo, { forceInTest: true });
+        assert.equal(dupRes.ok, false);
+        assert.equal(dupRes.reason, '本节已处理过');
+
+        hlsMock.currentLevel = 0;
+        hlsMock.autoLevelEnabled = true;
+        hlsVideo.currentSrc = 'https://cdn.example.com/lesson-2.m3u8';
+        hlsVideo.src = 'https://cdn.example.com/lesson-2.m3u8';
+        const resNextLesson = switchToLowestQuality(hlsVideo, { forceInTest: true });
+        assert.equal(resNextLesson.ok, true, 'SPA 复用 <video> 更换 src 后必须重新触发切最低画质');
+        assert.equal(hlsMock.currentLevel, 2);
+
+        // 3. video.js qualityLevels() 内核
+        (globalThis as any).unsafeWindow = undefined;
+        const qlItems = [
+          { height: 1080, enabled: true },
+          { height: 480, enabled: true },
+          { height: 720, enabled: true }
+        ];
+        const qlVideo: any = {
+          currentSrc: 'https://cdn.example.com/ql-1.m3u8',
+          player: {
+            qualityLevels: () => qlItems
+          }
+        };
+        const resQl = switchToLowestQuality(qlVideo, { forceInTest: true });
+        assert.equal(resQl.ok, true);
+        assert.equal(resQl.engine, 'qualityLevels');
+        assert.equal(resQl.height, 480);
+        assert.deepEqual(
+          qlItems.map((x) => x.enabled),
+          [false, true, false],
+          'qualityLevels 必须仅启用最低档并关闭更高清晰度'
+        );
+
+        // 4. video.js VHS representations() 内核
+        const repStates: boolean[] = [true, true, true];
+        const reps = [
+          { height: 720, enabled: (v: boolean) => { repStates[0] = v; } },
+          { height: 270, enabled: (v: boolean) => { repStates[1] = v; } },
+          { height: 1080, enabled: (v: boolean) => { repStates[2] = v; } }
+        ];
+        const vhsVideo: any = {
+          currentSrc: 'https://cdn.example.com/vhs-1.m3u8',
+          player: {
+            tech: () => ({ vhs: { representations: () => reps } })
+          }
+        };
+        const resVhs = switchToLowestQuality(vhsVideo, { forceInTest: true });
+        assert.equal(resVhs.ok, true);
+        assert.equal(resVhs.engine, 'vhsRepresentations');
+        assert.equal(resVhs.height, 270);
+        assert.deepEqual(repStates, [false, true, false], 'VHS representations 必须仅启用最低码率');
+
+        // 5. video.js currentResolution() 分辨率切换插件（超清/高清/标清）
+        let selectedLabel = '超清';
+        const rsVideo: any = {
+          currentSrc: 'https://cdn.example.com/cx-1.mp4',
+          player: {
+            groupedSrc: { label: { 超清: [{}], 高清: [{}], 标清: [{}] } },
+            currentResolution: (label?: string) => {
+              if (label) selectedLabel = label;
+              return { label: selectedLabel };
+            }
+          }
+        };
+        const resRs = switchToLowestQuality(rsVideo, { forceInTest: true });
+        assert.equal(resRs.ok, true);
+        assert.equal(resRs.engine, 'resolutionSwitcher');
+        assert.equal(selectedLabel, '标清', 'resolutionSwitcher 应自动选择最低的标清档');
+
+        // 6. scheduleLowestQualitySwitch 异步补检：初始 levels 为空，loadedmetadata 触发后自动切低并回调 onSwitched
+        const asyncHls: any = {
+          autoLevelEnabled: true,
+          currentLevel: -1,
+          levels: []
+        };
+        const eventHandlers = new Map<string, Set<Function>>();
+        const asyncVideo: any = {
+          currentSrc: 'https://cdn.example.com/async-1.m3u8',
+          player: { tech: () => ({ hls: asyncHls }) },
+          addEventListener: (ev: string, fn: Function) => {
+            if (!eventHandlers.has(ev)) eventHandlers.set(ev, new Set());
+            eventHandlers.get(ev)!.add(fn);
+          },
+          removeEventListener: (ev: string, fn: Function) => {
+            eventHandlers.get(ev)?.delete(fn);
+          }
+        };
+
+        let switchedCallbackRes: any = null;
+        const ac = new AbortController();
+        const cancelSchedule = scheduleLowestQualitySwitch(asyncVideo, {
+          signal: ac.signal,
+          retryDelaysMs: [40, 120],
+          forceInTest: true,
+          onSwitched: (r) => {
+            switchedCallbackRes = r;
+          }
+        });
+        assert.equal(switchedCallbackRes, null, 'levels 尚未解析完时不应误判成功');
+        assert.ok((eventHandlers.get('loadedmetadata')?.size ?? 0) > 0, '应注册 loadedmetadata 补检监听');
+
+        // 模拟 m3u8 清单解析完成并派发 loadedmetadata
+        asyncHls.levels = [{ height: 720 }, { height: 360 }];
+        for (const fn of Array.from(eventHandlers.get('loadedmetadata') || [])) {
+          fn();
+        }
+        assert.ok(switchedCallbackRes?.ok, 'loadedmetadata 就绪后必须立刻补检成功并触发 onSwitched');
+        assert.equal(switchedCallbackRes?.height, 360);
+        assert.equal(asyncHls.currentLevel, 1);
+        assert.equal(eventHandlers.get('loadedmetadata')?.size ?? 0, 0, '切换成功后必须自动清理事件监听');
+        cancelSchedule();
+
+        // 7. 无播放器对象时 Abort 清理与容错不抛错
+        const bareVideo: any = {
+          currentSrc: 'https://cdn.example.com/bare.mp4',
+          addEventListener: () => {},
+          removeEventListener: () => {}
+        };
+        const ac2 = new AbortController();
+        const cancelBare = scheduleLowestQualitySwitch(bareVideo, {
+          signal: ac2.signal,
+          retryDelaysMs: [30],
+          forceInTest: true
+        });
+        ac2.abort();
+        cancelBare();
+        const bareRes = switchToLowestQuality(bareVideo, { forceInTest: true, silentFailureLog: true });
+        assert.equal(bareRes.ok, false);
+        assert.equal(bareRes.reason, '未取得播放器实例');
+      } finally {
+        (globalThis as any).unsafeWindow = prevUnsafeWindow;
+        resetQualityState();
       }
     });
   });
