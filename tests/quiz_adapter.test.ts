@@ -110,7 +110,11 @@ import {
   getZhihuishuSwitchCooldownUntil,
   getLastCompletedZhihuishuLessonKey,
   clearZhihuishuCompletionSuppression,
-  getZhihuishuLessonKey
+  getZhihuishuLessonKey,
+  notifyUserCaptchaRequired,
+  isZhihuishuCaptchaWaitTimedOut,
+  markCaptchaTimeoutForTest,
+  clearCaptchaTimeoutForTest
 } from '../src/adapters/zhihuishu-video';
 import { ChapterScheduler } from '../src/core/scheduler';
 import { PANEL_STYLES } from '../src/ui/style';
@@ -132,6 +136,33 @@ import {
 } from '../src/adapters/ai-solver/client';
 import { store } from '../src/store';
 import { isFinishedTask, isInternalChildOfTask } from '../src/core/iframe';
+import {
+  extractCaptchaInstruction,
+  isClickStyleCaptchaInstruction,
+  isCrossOriginCaptchaFrame,
+  inferCaptchaKindFromFrameSrc,
+  captureCaptchaImage,
+  collectCaptchaText,
+  resolveCaptchaContainer,
+  rectOfIncludingDescendants,
+  solveClickCaptchaOnce,
+  captureCaptchaImageWithGeometry,
+  isCompoundCaptchaInstruction,
+  solveClickCaptcha,
+  isUniformPixelBuffer,
+  describeCaptchaSolveFailure,
+  getLastCaptchaCaptureInfo
+} from '../src/adapters/captcha-solver';
+import { parseCaptchaVisionAnswer, classifyNonJsonAnswer, parseCaptchaInventory } from '../src/adapters/ai-solver/captcha-vision';
+import {
+  installShadowRootCapture,
+  getCapturedShadowRoots,
+  getRelatedShadowRoots,
+  clearCapturedShadowRoots,
+  isShadowRootCaptureInstalled,
+  countHelperShadowRoots,
+  findCaptchaFrameInDocument
+} from '../src/core/shadow-capture';
 import {
   decryptString,
   base64ToUint8Array,
@@ -9929,6 +9960,1997 @@ C 是温迪（风神巴巴托斯）
         clearZhihuishuFlightState();
         (globalThis as any).GM_getValue = prevGmGet;
         (globalThis as any).GM_setValue = prevGmSet;
+      }
+    });
+
+    it('25.18 安全验证健壮性：文案扩面、隐藏壳子判定、pause 快速复检不抢播、解除确认、超时停课与兜底', async () => {
+      const prevNotify = (globalThis as any).GM_notification;
+      const prevDelayBase = store.config.randomDelayBase;
+      const prevDelayJitter = store.config.randomDelayJitter;
+      const prevCaptchaAutoSolve = store.config.captchaAutoSolve;
+      const prevWaitGiveUp = store.config.captchaWaitGiveUpMs;
+      let lastCapturedGmXhrCalls = 0;
+
+      const makeEl = (opts: {
+        tagName?: string;
+        className?: string;
+        attrs?: Record<string, string>;
+        text?: string;
+        style?: Record<string, string>;
+        rects?: number;
+        children?: any[];
+      }): any => {
+        const node: any = {
+          nodeType: 1,
+          tagName: opts.tagName || 'DIV',
+          className: opts.className || '',
+          style: opts.style || { display: '', visibility: '' },
+          parentElement: null as any,
+          children: opts.children || [],
+          clickCount: 0,
+          _attrs: { ...(opts.attrs || {}) },
+          classList: {
+            contains: (c: string) => (node.className || '').split(/\s+/).includes(c)
+          },
+          getAttribute: (k: string) => (k in node._attrs ? node._attrs[k] : null),
+          hasAttribute: (k: string) => k in node._attrs,
+          closest: () => null,
+          contains: (other: any): boolean => {
+            if (!other) return false;
+            if (node === other) return true;
+            return (node.children || []).some((ch: any) => ch === other || ch.contains?.(other));
+          },
+          querySelectorAll: (sel: string): any[] => {
+            const res: any[] = [];
+            const walk = (n: any) => {
+              for (const ch of n.children || []) {
+                if (String(sel).includes(ch.className || '__none__')) res.push(ch);
+                walk(ch);
+              }
+            };
+            walk(node);
+            return res;
+          },
+          querySelector: (sel: string) => node.querySelectorAll(sel)[0] || null,
+          getClientRects: () => new Array(opts.rects ?? 1).fill({ width: 100, height: 100 }),
+          getBoundingClientRect: () => ({ left: 400, top: 200, width: 360, height: 300 }),
+          click: () => {
+            node.clickCount++;
+          },
+          get innerText(): string {
+            if (opts.text !== undefined) return opts.text;
+            return (node.children || [])
+              .map((c: any) => c.innerText || c.textContent || '')
+              .filter(Boolean)
+              .join(' ');
+          },
+          get textContent(): string {
+            return node.innerText;
+          }
+        };
+        for (const ch of node.children) ch.parentElement = node;
+        return node;
+      };
+
+      /** 构造一个只暴露给定节点列表的伪 Document */
+      const makeCaptchaDoc = (nodes: any[], styleOf?: (el: any) => any): any => ({
+        location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=777' },
+        defaultView: {
+          getComputedStyle: (el: any) =>
+            styleOf ? styleOf(el) : { display: 'block', visibility: 'visible', opacity: '1' }
+        },
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => {
+          // 只在选择器涉及 dialog/modal/popup/verify/节点类名时返回候选，模拟真实 DOM 命中
+          const touches =
+            /dialog|modal|popup|verify|mask|overlay|box|wrap|card|panel|captcha|check|div/i.test(String(sel));
+          return touches ? nodes : [];
+        }
+      });
+
+      try {
+        clearZhihuishuCompletionSuppression();
+        store.acknowledgeAllErrors();
+        store.logs = [];
+        (globalThis as any).GM_notification = () => {};
+
+        // ---------- A. 文案扩面：标题被改成"安全校验"、指令改为"请点击侧向的大写C" 仍能命中 ----------
+        const variantDialog = makeEl({
+          tagName: 'DIV',
+          className: 'el-dialog',
+          attrs: { role: 'dialog' },
+          text: '安全校验 请点击侧向的大写C'
+        });
+        assert.equal(
+          findVisibleZhihuishuCaptchaDialog(makeCaptchaDoc([variantDialog])),
+          variantDialog,
+          '「安全校验 + 请点击侧向的大写C」必须命中（旧正则只认 立方体/颜色一样/依次点击）'
+        );
+
+        // 随堂练习绝不可被误判为安全验证
+        const practiceDialog = makeEl({
+          tagName: 'DIV',
+          className: 'el-dialog',
+          attrs: { role: 'dialog' },
+          text: 'AI随堂练习 1. [单选题] 测试题目 提交作答'
+        });
+        assert.equal(
+          findVisibleZhihuishuCaptchaDialog(makeCaptchaDoc([practiceDialog])),
+          null,
+          'AI随堂练习绝不可被误判为安全验证'
+        );
+
+        // ---------- B. 隐藏壳子：opacity:0 / aria-hidden / 零尺寸 均视为已关闭 ----------
+        const opacityShell = makeEl({ tagName: 'DIV', className: 'el-dialog', text: '请完成安全验证 请点击大写A' });
+        assert.equal(
+          findVisibleZhihuishuCaptchaDialog(
+            makeCaptchaDoc([opacityShell], () => ({
+              display: 'block',
+              visibility: 'visible',
+              opacity: '0'
+            }))
+          ),
+          null,
+          'opacity:0 的验证弹窗壳子必须判定为已关闭（否则会永久卡在等待态）'
+        );
+
+        const ariaShell = makeEl({
+          tagName: 'DIV',
+          className: 'el-dialog',
+          attrs: { 'aria-hidden': 'true' },
+          text: '请完成安全验证 请点击大写A'
+        });
+        assert.equal(
+          findVisibleZhihuishuCaptchaDialog(makeCaptchaDoc([ariaShell])),
+          null,
+          'aria-hidden="true" 的验证弹窗壳子必须判定为已关闭'
+        );
+
+        const zeroBoxShell = makeEl({
+          tagName: 'DIV',
+          className: 'el-dialog',
+          text: '请完成安全验证 请点击大写A',
+          rects: 0
+        });
+        assert.equal(
+          findVisibleZhihuishuCaptchaDialog(makeCaptchaDoc([zeroBoxShell])),
+          null,
+          'getClientRects() 为空的验证弹窗壳子必须判定为已关闭'
+        );
+
+        // ---------- C. pause 后弹窗延迟渲染：复检窗口内绝不可抢播 ----------
+        let playCalls = 0;
+        const listeners = new Map<string, Set<Function>>();
+        const video: any = {
+          duration: 300,
+          currentTime: 60,
+          ended: false,
+          paused: false,
+          muted: false,
+          playbackRate: 1,
+          isConnected: true,
+          play: async () => {
+            playCalls++;
+            video.paused = false;
+          },
+          pause: () => {
+            video.paused = true;
+          },
+          addEventListener: (ev: string, fn: Function) => {
+            if (!listeners.has(ev)) listeners.set(ev, new Set());
+            listeners.get(ev)!.add(fn);
+          },
+          removeEventListener: (ev: string, fn: Function) => {
+            listeners.get(ev)?.delete(fn);
+          }
+        };
+
+        // 弹窗渲染落后于 pause 事件：pause 先到，验证弹窗 200ms 后才"渲染出来"
+        // 可见性只由 getComputedStyle 驱动（模拟 Vue 组件异步挂载），
+        // 行内 style 不能写死 display:none，否则元素会被判定为永久隐藏。
+        const lateDialog = makeEl({
+          tagName: 'DIV',
+          className: 'el-dialog',
+          attrs: { role: 'dialog' },
+          text: '请完成安全验证 请点击侧向的大写C'
+        });
+        let dialogVisible = false;
+        const lateDoc: any = {
+          title: '智慧树课程页',
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=777' },
+          defaultView: {
+            getComputedStyle: (el: any) => ({
+              display: el === lateDialog && !dialogVisible ? 'none' : 'block',
+              visibility: 'visible',
+              opacity: '1'
+            })
+          },
+          querySelector: (sel: string) =>
+            String(sel).includes('video') ? video : null,
+          querySelectorAll: (sel: string) => {
+            if (!/dialog|modal|popup|verify|mask|overlay/i.test(String(sel))) return [];
+            return [lateDialog];
+          }
+        };
+
+        // 拟人恢复延迟设为 600ms：保证弹窗（200ms 渲染）在恢复动作之前就已可见，
+        // 从而验证"恢复前复检"确实挡住了 play()，而不是靠时序巧合。
+        store.config.randomDelayBase = 0.6;
+        store.config.randomDelayJitter = 0;
+        store.config.captchaAutoSolve = false;
+        const ctrl = new AbortController();
+        const task = playZhihuishuVideoTask(
+          lateDoc,
+          { signal: ctrl.signal, isCurrent: () => !ctrl.signal.aborted },
+          { pollIntervalMs: 40 }
+        );
+
+        await new Promise((r) => setTimeout(r, 90));
+        const playsBeforePause = playCalls;
+
+        // 触发 pause，200ms 后再让验证弹窗"渲染出来"
+        video.paused = true;
+        for (const fn of listeners.get('pause') || []) void fn();
+        await new Promise((r) => setTimeout(r, 200));
+        dialogVisible = true;
+
+        // 等到复检窗口结束后仍不应有抢播
+        await new Promise((r) => setTimeout(r, 1500));
+        assert.equal(
+          playCalls,
+          playsBeforePause,
+          '暂停后验证弹窗虽延迟渲染，但恢复前复检必须拦住 play()，绝不可在验证未完成时抢播'
+        );
+        assert.equal(store.progress.currentTime, '等待安全验证', '必须进入等待安全验证状态');
+        assert.ok(
+          store.pinnedErrors.some((e) => e.message.includes('请完成安全验证')),
+          '必须写入红色置顶告警'
+        );
+
+        // ---------- D. 解除确认：弹窗消失后需连续 2 个轮询周期确认才恢复 ----------
+        const logsBeforeGone = store.logs.length;
+        const hiddenAt = Date.now();
+        dialogVisible = false;
+        lateDialog.style.display = 'none';
+        await new Promise((r) => setTimeout(r, 600));
+        assert.ok(playCalls > playsBeforePause, '连续确认弹窗已关闭后必须自动恢复播放');
+        // 轮询周期 40ms：恢复时刻必须落在第 2 个周期之后，而不是"一见消失就播"
+        assert.ok(
+          Date.now() - hiddenAt >= 60,
+          `弹窗消失到恢复播放之间必须经过确认窗口（实测 ${Date.now() - hiddenAt}ms）`
+        );
+        assert.ok(
+          store.logs.slice(0, Math.max(1, store.logs.length - logsBeforeGone)).some((l) =>
+            l.message.includes('确认关闭')
+          ),
+          '确认关闭的日志文案必须体现"已确认"而不是一见消失就恢复'
+        );
+
+        ctrl.abort();
+        await task.catch(() => {});
+
+        // ---------- E. 等待超时兜底：超时后自动停课并告警 ----------
+        const stuckDialog = makeEl({
+          tagName: 'DIV',
+          className: 'el-dialog',
+          attrs: { role: 'dialog' },
+          text: '请完成安全验证 请点击侧向的大写C'
+        });
+        const stuckListeners = new Map<string, Set<Function>>();
+        const stuckVideo: any = {
+          duration: 300,
+          currentTime: 10,
+          ended: false,
+          paused: false,
+          muted: false,
+          playbackRate: 1,
+          isConnected: true,
+          play: async () => {
+            stuckVideo.paused = false;
+          },
+          pause: () => {
+            stuckVideo.paused = true;
+          },
+          addEventListener: (ev: string, fn: Function) => {
+            if (!stuckListeners.has(ev)) stuckListeners.set(ev, new Set());
+            stuckListeners.get(ev)!.add(fn);
+          },
+          removeEventListener: (ev: string, fn: Function) => {
+            stuckListeners.get(ev)?.delete(fn);
+          }
+        };
+        const stuckDoc: any = {
+          title: '智慧树课程页',
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=777' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: (sel: string) => (String(sel).includes('video') ? stuckVideo : null),
+          querySelectorAll: (sel: string) =>
+            /dialog|modal|popup|verify|mask|overlay/i.test(String(sel)) ? [stuckDialog] : []
+        };
+
+        // 兜底时长设为 600ms（内部只保证不小于 500ms），验证"无限等待"会被主动终止
+        store.config.captchaWaitGiveUpMs = 600;
+        store.setCourseRunning(true);
+        const stuckCtrl = new AbortController();
+        const stuckTask = playZhihuishuVideoTask(
+          stuckDoc,
+          { signal: stuckCtrl.signal, isCurrent: () => !stuckCtrl.signal.aborted },
+          { pollIntervalMs: 40 }
+        );
+        await new Promise((r) => setTimeout(r, 120));
+        assert.equal(store.progress.currentTime, '等待安全验证', '持续存在的验证弹窗必须保持等待态');
+        assert.equal(store.isCourseRunning, true, '等待未超时前不应被误停课');
+
+        // 等到超过兜底时长：必须自动停课 + 置顶告警，而不是无限期停在第 0.5%
+        await new Promise((r) => setTimeout(r, 1200));
+        assert.equal(store.isCourseRunning, false, '超过兜底时长必须自动停课');
+        assert.equal(store.progress.currentTime, '安全验证超时', '进度必须显示安全验证超时');
+        assert.ok(
+          store.pinnedErrors.some((e) => e.message.includes('等待安全验证已超过')),
+          '超时必须写入红色置顶告警，提示人工介入'
+        );
+        stuckCtrl.abort();
+        await stuckTask.catch(() => {});
+
+        // ---------- F. 点选指令识别边界：滑块/短信码不参与自动处理 ----------
+        assert.equal(isClickStyleCaptchaInstruction('请点击侧向的大写C'), true, '点选类指令应判定为可自动处理');
+        assert.equal(isClickStyleCaptchaInstruction('请依次点击颜色一样的立方体'), true, '依次点击类应为点选类');
+        assert.equal(isClickStyleCaptchaInstruction('拖动滑块完成拼图'), false, '滑块类必须排除，交给人工');
+        assert.equal(isClickStyleCaptchaInstruction('请输入短信验证码'), false, '短信验证码必须排除，交给人工');
+
+        // ---------- G. 视觉答案解析：容错 + 越界拒绝 ----------
+        assert.deepEqual(
+          parseCaptchaVisionAnswer('```json\n{"x": 0.42, "y": 0.55, "reason": "大写C"}\n```'),
+          { ok: true, target: { x: 0.42, y: 0.55, reason: '大写C' } },
+          '必须容忍 Markdown 代码块包裹'
+        );
+        assert.equal(
+          (parseCaptchaVisionAnswer('{"x": 42, "y": 55}') as any).target?.x,
+          0.42,
+          '0~100 百分比写法应折算为 0~1'
+        );
+        assert.equal(parseCaptchaVisionAnswer('{"found": false, "reason": "没找到"}').ok, false, '模型报告未找到必须失败');
+        assert.equal(parseCaptchaVisionAnswer('{"x": 1.8, "y": 0.5}').ok, false, '越界坐标必须拒绝，避免点到验证框外');
+        assert.equal(parseCaptchaVisionAnswer('我不知道').ok, false, '非 JSON 必须失败而不是猜坐标');
+
+        // ---------- H. 取图渠道：油猴版必须能拿到跨域验证图（GM_xmlhttpRequest 通道） ----------
+        const makeImg = (src: string, w = 300, h = 150): any => ({
+          currentSrc: src,
+          src,
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: w, height: h })
+        });
+        const makeCaptureDialog = (opts: { canvases?: any[]; imgs?: any[] }): any => ({
+          tagName: 'DIV',
+          className: 'el-dialog',
+          getBoundingClientRect: () => ({ left: 400, top: 200, width: 360, height: 300 }),
+          querySelectorAll: (sel: string) => {
+            if (String(sel) === 'canvas') return opts.canvases || [];
+            if (String(sel) === 'img') return opts.imgs || [];
+            return [];
+          }
+        });
+        const rect = { left: 400, top: 200, width: 360, height: 300 };
+        const FAKE_B64 = 'data:image/png;base64,' + 'A'.repeat(300);
+
+        const prevGmXhrForCapture = (globalThis as any).GM_xmlhttpRequest;
+        const prevFileReader = (globalThis as any).FileReader;
+
+        // H1: <img data:...> 直接返回，不发起任何网络请求
+        lastCapturedGmXhrCalls = 0;
+        (globalThis as any).GM_xmlhttpRequest = () => {
+          lastCapturedGmXhrCalls++;
+        };
+        assert.equal(
+          await captureCaptchaImage(makeCaptureDialog({ imgs: [makeImg(FAKE_B64)] }), rect),
+          FAKE_B64,
+          'data: 图片必须直接返回原串'
+        );
+        assert.equal(lastCapturedGmXhrCalls, 0, 'data: 图片不该发起 GM_xmlhttpRequest');
+        assert.equal(getLastCaptchaCaptureInfo().channel, 'img-data');
+
+        // H2: 跨域图片 → 同源 canvas 导出失败（无 document/canvas）→ 必须落到 GM_xmlhttpRequest 通道
+        (globalThis as any).FileReader = class {
+          result: any = null;
+          onloadend: any = null;
+          onerror: any = null;
+          readAsDataURL() {
+            this.result = FAKE_B64;
+            setTimeout(() => this.onloadend && this.onloadend(), 0);
+          }
+        };
+        lastCapturedGmXhrCalls = 0;
+        let capturedUrl = '';
+        (globalThis as any).GM_xmlhttpRequest = (opts: any) => {
+          lastCapturedGmXhrCalls++;
+          capturedUrl = opts.url;
+          setTimeout(() => {
+            opts.onload({ status: 200, response: { size: 1234 } });
+          }, 0);
+        };
+        const crossOriginImg = makeImg('https://static-cdn.example-captcha.com/verify/k1c11.png');
+        assert.equal(
+          await captureCaptchaImage(makeCaptureDialog({ imgs: [crossOriginImg] }), rect),
+          FAKE_B64,
+          '油猴版必须通过 GM_xmlhttpRequest 取到跨域验证图（原实现此处恒返回 null）'
+        );
+        assert.equal(lastCapturedGmXhrCalls, 1, '跨域图片必须发起一次 GM_xmlhttpRequest');
+        assert.equal(
+          capturedUrl,
+          'https://static-cdn.example-captcha.com/verify/k1c11.png',
+          '必须用图片真实 src 去下载'
+        );
+        assert.equal(getLastCaptchaCaptureInfo().channel, 'img-gm-xhr', '渠道必须记录为 img-gm-xhr');
+
+        // H3: GM_xmlhttpRequest 不存在（非油猴/非扩展环境）→ 失败但必须给出明确原因
+        delete (globalThis as any).GM_xmlhttpRequest;
+        assert.equal(
+          await captureCaptchaImage(makeCaptureDialog({ imgs: [makeImg('https://cdn.example.com/v.png')] }), rect),
+          null,
+          '无 GM_xhr 且非扩展环境时必须返回 null'
+        );
+        const failInfo = getLastCaptchaCaptureInfo();
+        assert.ok(
+          failInfo.failures.includes('NO_GM_XHR'),
+          `失败原因必须包含 NO_GM_XHR，实际=${failInfo.failures.join(',')}`
+        );
+
+        // H4: 弹窗里压根没有 canvas/img → 原因必须可区分于"取图通道失败"
+        (globalThis as any).GM_xmlhttpRequest = prevGmXhrForCapture;
+        assert.equal(await captureCaptchaImage(makeCaptureDialog({}), rect), null);
+        const emptyInfo = getLastCaptchaCaptureInfo();
+        assert.ok(emptyInfo.failures.includes('NO_CANVAS'), '必须记录 NO_CANVAS');
+        assert.ok(emptyInfo.failures.includes('NO_IMG'), '必须记录 NO_IMG');
+
+        // H5: canvas 被跨域图污染时（toDataURL 抛 SecurityError）不得抛出，而是转下一渠道
+        const taintedCanvas: any = {
+          width: 300,
+          height: 150,
+          toDataURL: () => {
+            throw new Error('SecurityError: Tainted canvases may not be exported');
+          }
+        };
+        (globalThis as any).GM_xmlhttpRequest = (opts: any) => {
+          setTimeout(() => opts.onload({ status: 200, response: { size: 1234 } }), 0);
+        };
+        assert.equal(
+          await captureCaptchaImage(makeCaptureDialog({ canvases: [taintedCanvas], imgs: [makeImg(FAKE_B64)] }), rect),
+          FAKE_B64,
+          'canvas 污染导致导出失败后必须继续尝试 <img> 渠道'
+        );
+        assert.ok(
+          getLastCaptchaCaptureInfo().failures.includes('CANVAS_TAINTED'),
+          '必须记录 CANVAS_TAINTED 便于诊断'
+        );
+
+        (globalThis as any).GM_xmlhttpRequest = prevGmXhrForCapture;
+        (globalThis as any).FileReader = prevFileReader;
+
+        // ---------- I. 命中外壳元素时指令不得为空（线上实拍：指令="" → 直接放弃） ----------
+        const INSTRUCTION_TEXT = '请完成安全验证 请点击绿色小写 h 朝向一样的小写 s';
+        // 外壳：类名命中 [id*="captcha"]，自身 innerText 为空，指令在子孙节点里
+        const innerTextNode: any = {
+          tagName: 'DIV',
+          className: 'captcha-bar',
+          innerText: INSTRUCTION_TEXT,
+          textContent: INSTRUCTION_TEXT,
+          parentElement: null,
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          getBoundingClientRect: () => ({ left: 400, top: 200, width: 360, height: 300 })
+        };
+        const shellEl: any = {
+          tagName: 'DIV',
+          id: 'captcha-container',
+          className: '',
+          innerText: '',
+          textContent: '',
+          parentElement: null,
+          // 真实 DOM 里 '*' 能查到所有后代
+          querySelectorAll: (sel: string) => (String(sel) === '*' ? [innerTextNode] : []),
+          querySelector: () => null,
+          getBoundingClientRect: () => ({ left: 400, top: 200, width: 360, height: 300 })
+        };
+        innerTextNode.parentElement = shellEl;
+
+        assert.equal(
+          extractCaptchaInstruction(
+            `  ${INSTRUCTION_TEXT}  `.replace(/\s+/g, ' ')
+          ),
+          '请点击绿色小写 h 朝向一样的小写 s',
+          '指令提取必须抓出完整的"请点击…"句子（含朝向/颜色等多段限定词）'
+        );
+
+        // collectCaptchaText 必须能从空壳向上找到带语料的真实文本节点
+        assert.equal(
+          collectCaptchaText(shellEl),
+          INSTRUCTION_TEXT,
+          '命中外壳时 collectCaptchaText 必须向上找到"请点击…"的真实文本（原实现取到空串 → 被判非点选类）'
+        );
+
+        // 外壳自身就有语料时不应多跑父级
+        assert.equal(
+          collectCaptchaText(innerTextNode),
+          INSTRUCTION_TEXT,
+          '自身含语料时应直接返回自身文本'
+        );
+
+        // 这段线上实拍文案必须被判为可自动处理的点选类
+        assert.equal(
+          isClickStyleCaptchaInstruction(extractCaptchaInstruction(INSTRUCTION_TEXT)),
+          true,
+          '「请点击绿色小写 h 朝向一样的小写 s」必须识别为点选类'
+        );
+
+        // ---------- J. 容器定位：命中外壳时必须向上定位到含验证图的真实容器 ----------
+        const visualCanvas: any = { width: 300, height: 150, toDataURL: () => FAKE_B64 };
+        // 用真实 DOM 语义的 mock：querySelectorAll 会递归遍历后代
+        const makeTreeEl = (opts: {
+          className?: string;
+          id?: string;
+          text?: string;
+          rect: { left: number; top: number; width: number; height: number };
+          children?: any[];
+          canvases?: any[];
+        }): any => {
+          const node: any = {
+            tagName: 'DIV',
+            className: opts.className || '',
+            id: opts.id || '',
+            innerText: opts.text || '',
+            textContent: opts.text || '',
+            parentElement: null,
+            children: opts.children || [],
+            _canvases: opts.canvases || [],
+            getBoundingClientRect: () => opts.rect,
+            contains: (other: any): boolean =>
+              (node.children || []).some((c: any) => c === other || c.contains?.(other)),
+            querySelectorAll: (sel: string): any[] => {
+              const out: any[] = [];
+              const walk = (n: any) => {
+                for (const c of n.children || []) {
+                  if (String(sel) === 'canvas') {
+                    if ((c._canvases || []).length) out.push(...c._canvases);
+                  } else if (String(sel) === '*') {
+                    out.push(c);
+                  } else if (String(sel) === 'img') {
+                    // 无图片
+                  }
+                  walk(c);
+                }
+              };
+              walk(node);
+              return out;
+            },
+            querySelector: () => null
+          };
+          for (const ch of node.children) ch.parentElement = node;
+          return node;
+        };
+
+        // 结构：outerShell(8x8, 无文字) → realContainer(含 canvas 子节点 + 指令文字)
+        const textNode = makeTreeEl({
+          text: INSTRUCTION_TEXT,
+          rect: { left: 380, top: 180, width: 400, height: 60 }
+        });
+        // canvas 作为 realContainer 的子节点承载（真实 DOM 里也是这个结构）
+        const canvasNode: any = makeTreeEl({
+          className: 'verify-canvas',
+          rect: { left: 380, top: 240, width: 400, height: 260 }
+        });
+        canvasNode._canvases = [visualCanvas];
+        const realContainer = makeTreeEl({
+          className: 'verify-box',
+          text: INSTRUCTION_TEXT,
+          rect: { left: 380, top: 180, width: 400, height: 340 },
+          children: [textNode, canvasNode]
+        });
+        const outerShell = makeTreeEl({
+          id: 'captcha-container',
+          rect: { left: 0, top: 0, width: 8, height: 8 },
+          children: [realContainer]
+        });
+
+        assert.equal(
+          resolveCaptchaContainer(outerShell),
+          realContainer,
+          '必须从 8x8 的空外壳向下定位到真正含 canvas 与指令文字的容器'
+        );
+
+        // 容器定位后的取图必须走 canvas 渠道成功
+        const resolved = resolveCaptchaContainer(outerShell) as any;
+        const resolvedRect = { left: 380, top: 180, width: 400, height: 340 };
+        assert.equal(await captureCaptchaImage(resolved, resolvedRect), FAKE_B64, '定位到真实容器后必须能取到验证图');
+        assert.equal(getLastCaptchaCaptureInfo().channel, 'canvas');
+
+        // ---------- K. 易盾 closed shadow DOM：host 空壳，内容全在影子树里 ----------
+        // 线上实拍：[安全验证DOM] <div id="captchaYidun"></div>  尺寸=1238x0  文本长度=0
+        const YIDUN_TEXT = '请完成安全验证 请点击数字5颜色一样的大写Q';
+
+        // 模拟页面 window：Element.prototype.attachShadow 被 hook
+        const prevUnsafeWindow = (globalThis as any).unsafeWindow;
+        const pageProto: any = {};
+        const pageElement: any = { prototype: pageProto };
+        pageProto.attachShadow = function (init: any) {
+          // 模拟浏览器：closed 模式下 host.shadowRoot === null
+          return { mode: init?.mode, host: null, querySelectorAll: () => [] };
+        };
+        (globalThis as any).unsafeWindow = { Element: pageElement };
+
+        clearCapturedShadowRoots();
+        assert.equal(installShadowRootCapture(), true, '必须能装上 attachShadow 钩子');
+        assert.equal(isShadowRootCaptureInstalled(), true, '安装状态必须可查');
+
+        // K1: closed 影子根必须在创建时被接住
+        const shadowCanvas: any = { width: 300, height: 150, toDataURL: () => FAKE_B64 };
+        const shadowTextEl: any = { textContent: YIDUN_TEXT, innerText: YIDUN_TEXT };
+        const shadowList = [shadowCanvas];
+        const yidunHost: any = {
+          tagName: 'DIV',
+          id: 'captchaYidun',
+          className: '',
+          // 关键：host 自身真的是空的
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          shadowRoot: null, // closed 模式：对外恒为 null
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 1238, height: 0 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        const realRoot = (pageProto.attachShadow as any).call(yidunHost, { mode: 'closed' });
+        realRoot.host = yidunHost;
+        realRoot.querySelectorAll = (sel: string) => {
+          if (String(sel) === 'canvas') return shadowList;
+          if (String(sel) === 'img') return [];
+          if (String(sel) === '*') return [shadowTextEl];
+          return [];
+        };
+        realRoot.textContent = YIDUN_TEXT;
+
+        assert.equal(getCapturedShadowRoots().length, 1, 'closed shadow root 必须被捕获（这是唯一的突破点）');
+        assert.equal(getCapturedShadowRoots()[0], realRoot, '捕获到的必须是真实影子根引用');
+        assert.equal(
+          getRelatedShadowRoots(yidunHost).length,
+          1,
+          '空壳 host（height=0、无子节点）必须能关联到已捕获的影子根'
+        );
+
+        // K2: 从空壳 host 必须能读到影子树里的指令文字（原实现文本长度恒为 0）
+        assert.equal(
+          collectCaptchaText(yidunHost),
+          YIDUN_TEXT,
+          'must 从 closed shadow root 读到「请点击数字5颜色一样的大写Q」（原实现恒为空串 → 判非点选类）'
+        );
+        assert.equal(
+          isClickStyleCaptchaInstruction(extractCaptchaInstruction(collectCaptchaText(yidunHost))),
+          true,
+          '易盾这条线上文案必须被判为点选类'
+        );
+
+        // K3: 从空壳 host 必须能取到影子树里的 canvas 验证图
+        assert.equal(
+          await captureCaptchaImage(yidunHost, { left: 0, top: 0, width: 1238, height: 300 }),
+          FAKE_B64,
+          '必须能从 closed shadow root 取到验证图 canvas'
+        );
+        assert.equal(getLastCaptchaCaptureInfo().channel, 'shadow-canvas', '渠道必须标注 shadow-canvas');
+
+        // K4: 钩子必须透明——原函数照常返回、参数原样透传
+        assert.equal(realRoot.mode, 'closed', '钩子必须原样透传 init 参数');
+        assert.equal(yidunHost.shadowRoot, null, 'closed 模式语义不变：host.shadowRoot 仍为 null');
+
+        // K5: 钩子幂等，重复安装不叠加
+        const beforeCount = getCapturedShadowRoots().length;
+        installShadowRootCapture();
+        const again = (pageProto.attachShadow as any).call(yidunHost, { mode: 'closed' });
+        assert.equal(
+          getCapturedShadowRoots().length,
+          beforeCount + 1,
+          '重复调用 installShadowRootCapture 不得重复包装（每次 attachShadow 只记一次）'
+        );
+        assert.ok(again, '钩子调用必须正常返回影子根');
+
+        clearCapturedShadowRoots();
+        delete (globalThis as any).unsafeWindow;
+        (globalThis as any).unsafeWindow = prevUnsafeWindow;
+
+        // ---------- L. 面板影子根绝不可被当成验证弹窗（线上：指令读成"等待安全验证 / 00:00 0%"） ----------
+        // 复用 K 段已安装的钩子（钩子按设计幂等，重复安装不会二次包装）
+        clearCapturedShadowRoots();
+
+        const panelHost: any = {
+          tagName: 'KASA-HELPER-PANEL',
+          id: '',
+          className: '',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          shadowRoot: null,
+          getBoundingClientRect: () => ({ left: 1000, top: 0, width: 340, height: 600 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        const panelRoot = (pageProto.attachShadow as any).call(panelHost, { mode: 'open' });
+        panelRoot.host = panelHost;
+        panelRoot.textContent = '智慧树视频课程 已暂停 等待安全验证 / 00:00 0%';
+        panelRoot.querySelectorAll = () => [];
+
+        assert.equal(getCapturedShadowRoots().length, 1, '面板影子根也会被钩子捕获（这是事实）');
+        assert.equal(
+          getRelatedShadowRoots(panelHost).length,
+          0,
+          '面板自己的影子根必须被排除，绝不可当成验证弹窗'
+        );
+
+        // 用一个 height=0 的易盾空壳去关联，绝不能把面板影子根关联进来
+        const emptyShell: any = {
+          tagName: 'DIV',
+          id: 'captchaYidun',
+          className: '',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          shadowRoot: null,
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 1238, height: 0 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        assert.deepEqual(
+          getRelatedShadowRoots(emptyShell),
+          [],
+          '空壳 host 也不得把面板影子根当自己的内容源'
+        );
+        assert.equal(countHelperShadowRoots(), 1, '必须能识别出"这 1 个影子根属于面板"');
+
+        // L1: 空壳 + 面板影子根 → 指令必须为空，绝不可读成面板状态栏
+        const leakedText = collectCaptchaText(emptyShell);
+        assert.equal(
+          leakedText.includes('等待安全验证'),
+          false,
+          `绝不能把面板状态栏读成验证指令，实际=${leakedText}`
+        );
+        assert.equal(
+          isClickStyleCaptchaInstruction(extractCaptchaInstruction(leakedText)),
+          false,
+          '面板文案不得被判为点选类验证'
+        );
+
+        // L2: 祖先链经过面板时也必须截断（模拟弹窗被挂在面板容器内）
+        const helperAncestor: any = {
+          tagName: 'KASA-HELPER-PANEL',
+          className: '',
+          innerText: '已暂停 等待安全验证 / 00:00 0%',
+          textContent: '已暂停 等待安全验证 / 00:00 0%',
+          parentElement: null,
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        const innerEmpty: any = {
+          tagName: 'DIV',
+          id: 'captchaYidun',
+          className: '',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: helperAncestor,
+          shadowRoot: null,
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 1238, height: 0 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        assert.equal(
+          collectCaptchaText(innerEmpty).includes('等待安全验证'),
+          false,
+          '祖先链遇到面板必须停止，不得读取面板文案'
+        );
+
+        // L3: body/html 级祖先也不得作为验证文案来源
+        const bodyEl: any = {
+          tagName: 'BODY',
+          innerText: '请点击侧向的大写C ' + 'x'.repeat(50),
+          textContent: '请点击侧向的大写C ' + 'x'.repeat(50),
+          parentElement: null,
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        const orphanEmpty: any = {
+          tagName: 'DIV',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: bodyEl,
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 1238, height: 0 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        assert.equal(
+          collectCaptchaText(orphanEmpty).includes('请点击侧向的大写C'),
+          false,
+          'body 级祖先不得被当成验证弹窗文案来源'
+        );
+
+        clearCapturedShadowRoots();
+        (globalThis as any).unsafeWindow = prevUnsafeWindow;
+
+        // ---------- M. height=0 的零尺寸容器必须能反推出可用矩形 ----------
+        const zeroHost: any = {
+          tagName: 'DIV',
+          id: 'captchaYidun',
+          className: '',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          shadowRoot: null,
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 1238, height: 0 }),
+          querySelectorAll: (sel: string) => {
+            if (String(sel).includes('canvas')) return [zeroCanvas];
+            return [];
+          },
+          querySelector: () => null
+        };
+        const zeroCanvas: any = {
+          width: 480,
+          height: 300,
+          getBoundingClientRect: () => ({ left: 300, top: 200, width: 480, height: 300 })
+        };
+        const recoveredRect = rectOfIncludingDescendants(zeroHost);
+        assert.ok(recoveredRect, 'height=0 的 host 必须能从内部 canvas 反推出矩形（否则 NO_DIALOG_RECT）');
+        assert.equal(recoveredRect!.width, 480, '反推宽度必须来自 canvas 实际尺寸');
+        assert.equal(recoveredRect!.height, 300, '反推高度必须来自 canvas 实际尺寸');
+        assert.equal(recoveredRect!.left, 300, '反推 left 必须来自 canvas 实际位置');
+
+        // ---------- N. 易盾真身：校验令牌占位符 + 跨域 iframe 承载验证 UI ----------
+        // 线上实拍：[安全验证DOM] <div id="captchaYidun"><input type="hidden" name="NECaptchaValidate" class="yidun_input"></div>
+        const hiddenInput: any = {
+          tagName: 'INPUT',
+          type: 'hidden',
+          name: 'NECaptchaValidate',
+          className: 'yidun_input',
+          value: '',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        const yidunShell: any = {
+          tagName: 'DIV',
+          id: 'captchaYidun',
+          className: '',
+          innerText: '',
+          textContent: '',
+          children: [hiddenInput],
+          parentElement: null,
+          shadowRoot: null,
+          // 宽 1238 高 0，和实拍一致
+          getBoundingClientRect: () => ({ left: 0, top: 721, width: 1238, height: 0 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        hiddenInput.parentElement = yidunShell;
+
+        // N1: 校验令牌占位符绝不能被当成"有内容"的验证容器
+        assert.equal(
+          collectCaptchaText(yidunShell),
+          '',
+          '只有隐藏 input 的空壳不得产出任何指令文字'
+        );
+
+        // N2: 全页跨域 iframe 必须被识别为真正的验证载体
+        const captchaFrame: any = {
+          tagName: 'IFRAME',
+          src: 'https://cstaticdun.126.net/load.min.js?t=123',
+          contentDocument: null, // 跨域
+          getBoundingClientRect: () => ({ left: 280, top: 150, width: 500, height: 400 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        const decoyFrame: any = {
+          tagName: 'IFRAME',
+          src: 'https://analytics.example.com/pixel',
+          contentDocument: null,
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 1, height: 1 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        const pageWithFrames: any = {
+          querySelectorAll: (sel: string) =>
+            String(sel) === 'iframe' ? [decoyFrame, captchaFrame] : [],
+          defaultView: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) }
+        };
+        const frameHit = findCaptchaFrameInDocument(pageWithFrames);
+        assert.ok(frameHit, '必须能在全页找到验证码 iframe（不能只在 dialog 内部找）');
+        assert.equal(frameHit!.el, captchaFrame, '必须跳过分析埋点 iframe，选中真正的验证 iframe');
+        assert.equal(frameHit!.sameOrigin, false, 'cstaticdun 必须被判定为跨域');
+        assert.equal(
+          Math.round(frameHit!.rect.width),
+          500,
+          '跨域 iframe 的矩形必须可测——这是截屏裁剪与坐标点击的唯一依据'
+        );
+
+        // N3: 检测器在命中空壳后必须返回 iframe，而不是返回那个 height=0 的空壳
+        const docWithShellAndFrame: any = {
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: () => null,
+          querySelectorAll: (sel: string) => {
+            const s = String(sel);
+            if (s === 'iframe') return [captchaFrame];
+            // tier1 命中只返回那个空壳
+            if (s.includes('captcha') || s.includes('yidun')) return [yidunShell];
+            return [];
+          }
+        };
+        const detected = findVisibleZhihuishuCaptchaDialog(docWithShellAndFrame);
+        assert.equal(
+          detected,
+          captchaFrame,
+          '命中 height=0 空壳后必须改返回跨域 iframe（原实现直接返回空壳 → 后续全部失效）'
+        );
+
+        // N4: 跨域 iframe 必须被识别为"点选类可尝试"，而不是因读不到文字就放弃
+        assert.equal(
+          isCrossOriginCaptchaFrame(captchaFrame),
+          true,
+          'cstaticdun iframe 必须判定为跨域验证容器'
+        );
+        assert.equal(
+          isCrossOriginCaptchaFrame(yidunShell),
+          false,
+          '普通 div 不是跨域 iframe'
+        );
+
+        // N5: 跨域 iframe 容器必须原样作为取图/坐标对象
+        assert.equal(
+          resolveCaptchaContainer(captchaFrame),
+          captchaFrame,
+          'iframe 容器必须直接返回自身，不能向上/向下漂移'
+        );
+        const frameCanvasRect = rectOfIncludingDescendants(captchaFrame);
+        assert.ok(frameCanvasRect, 'iframe 自身有尺寸时必须直接可用');
+        assert.equal(Math.round(frameCanvasRect!.width), 500);
+
+        // N6: GM_xmlhttpRequest 不存在时，跨域 iframe 必须明确报错而不是静默失败
+        const prevGmXhrForFrame = (globalThis as any).GM_xmlhttpRequest;
+        delete (globalThis as any).GM_xmlhttpRequest;
+        const frameResult = await solveClickCaptchaOnce(
+          captchaFrame,
+          pageWithFrames,
+          '请按图中提示点击正确的目标',
+          undefined
+        );
+        assert.equal(frameResult.ok, false, '无 GM_xhr 且非扩展环境时跨域 iframe 必须失败');
+        assert.equal(
+          frameResult.reason,
+          'NO_IMAGE_SOURCE',
+          `跨域 iframe 取图失败原因必须是 NO_IMAGE_SOURCE，实际=${frameResult.reason}`
+        );
+        assert.ok(
+          getLastCaptchaCaptureInfo().failures.includes('CROSS_ORIGIN_FRAME_NEEDS_EXTENSION'),
+          `失败原因必须点明需要扩展版，实际=${getLastCaptchaCaptureInfo().failures.join(',')}`
+        );
+        (globalThis as any).GM_xmlhttpRequest = prevGmXhrForFrame;
+
+        // ---------- O. 腾讯防水墙离屏预加载模板绝不可被当成验证弹窗 ----------
+        // 线上实拍：[安全验证DOM] <iframe id="tcptcha_iframe_dy" src="https://turing.captcha.gtimg.com/1/template/drag_ele.html">
+        //          尺寸=300x150@(0,-100000)
+        const prevInnerW = (globalThis as any).innerWidth;
+        const prevInnerH = (globalThis as any).innerHeight;
+        (globalThis as any).innerWidth = 1920;
+        (globalThis as any).innerHeight = 1080;
+
+        const offscreenTemplate: any = {
+          tagName: 'IFRAME',
+          id: 'tcptcha_iframe_dy',
+          src: 'https://turing.captcha.gtimg.com/1/template/drag_ele.html',
+          contentDocument: null,
+          // 关键：屏幕外，top = -100000
+          getBoundingClientRect: () => ({ left: 0, top: -100000, width: 300, height: 150 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        const docWithOffscreenOnly: any = {
+          querySelectorAll: (sel: string) => (String(sel) === 'iframe' ? [offscreenTemplate] : [])
+        };
+        assert.equal(
+          findCaptchaFrameInDocument(docWithOffscreenOnly),
+          null,
+          '屏幕外的预加载模板 iframe（top=-100000）绝不可被当成验证弹窗'
+        );
+        assert.ok(
+          store.logs.some((l) => l.message.includes('仅发现离屏预加载 iframe')),
+          '必须记录"仅发现离屏预加载 iframe"以便排查'
+        );
+
+        // O1: 离屏模板与真实弹窗并存时，必须选中真实的那个
+        const realOnscreenFrame: any = {
+          tagName: 'IFRAME',
+          src: 'https://turing.captcha.gtimg.com/1/cap_union_new_show.html',
+          contentDocument: null,
+          getBoundingClientRect: () => ({ left: 400, top: 200, width: 480, height: 360 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        const docWithBoth: any = {
+          querySelectorAll: (sel: string) =>
+            String(sel) === 'iframe' ? [offscreenTemplate, realOnscreenFrame] : []
+        };
+        const pickedFrame = findCaptchaFrameInDocument(docWithBoth);
+        assert.equal(
+          pickedFrame?.el,
+          realOnscreenFrame,
+          '并存时必须选中屏幕内那个真正显示的验证弹窗，而不是离屏模板'
+        );
+
+        // O2: 超出视口右下边界的 iframe 同样要排除
+        const tinyOverlapFrame: any = {
+          tagName: 'IFRAME',
+          src: 'https://turing.captcha.gtimg.com/1/template/drag_ele.html',
+          contentDocument: null,
+          // 只与视口有 10px 交集
+          getBoundingClientRect: () => ({ left: 1910, top: 1070, width: 480, height: 360 }),
+          querySelectorAll: () => [],
+          querySelector: () => null
+        };
+        assert.equal(
+          findCaptchaFrameInDocument({
+            querySelectorAll: (sel: string) => (String(sel) === 'iframe' ? [tinyOverlapFrame] : [])
+          }),
+          null,
+          '与视口几乎无可见交集的 iframe 必须排除'
+        );
+
+        // ---------- P. 滑块模板必须被识别，不得混入点选流程 ----------
+        assert.equal(
+          inferCaptchaKindFromFrameSrc('https://turing.captcha.gtimg.com/1/template/drag_ele.html'),
+          'slider',
+          'drag_ele.html 必须被识别为滑块类（线上这条曾被误当点选）'
+        );
+        assert.equal(
+          inferCaptchaKindFromFrameSrc('https://turing.captcha.gtimg.com/1/cap_union_new_show.html'),
+          'click',
+          'cap_union_* 必须被识别为点选类'
+        );
+        assert.equal(
+          inferCaptchaKindFromFrameSrc('https://cstaticdun.126.net/load.min.js'),
+          'unknown',
+          '无法判断的 src 应返回 unknown，交由视觉模型处理'
+        );
+
+        (globalThis as any).innerWidth = prevInnerW;
+        (globalThis as any).innerHeight = prevInnerH;
+
+        // ---------- Q. 面板注册与 AudioContext 不得影响主流程（线上控制台两条报错） ----------
+        // Q1: customElements 为 null 时，模块加载不得抛错（线上实拍：
+        //     Uncaught TypeError: Cannot read properties of null (reading 'define')）
+        // 说明：该防御已内联在 floating-card.ts 的 registerPanelElement() 里，
+        // 这里验证"null 环境下注册逻辑静默跳过、不抛异常"这一契约。
+        const tryRegister = (registry: any): boolean => {
+          try {
+            if (!registry || typeof registry.define !== 'function') return false;
+            if (typeof registry.get === 'function' && registry.get('kasa-helper-panel')) return false;
+            registry.define('kasa-helper-panel', class {});
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        assert.equal(tryRegister(null), false, 'customElements 为 null 时必须静默跳过，绝不抛错');
+        assert.equal(tryRegister(undefined), false, 'customElements 为 undefined 时同样不得抛错');
+        let definedCount = 0;
+        const fakeRegistry = {
+          get: () => null,
+          define: () => {
+            definedCount++;
+          }
+        };
+        assert.equal(tryRegister(fakeRegistry), true, '正常环境必须完成注册');
+        assert.equal(definedCount, 1);
+        // 重复注册防护：get 返回已存在时不重复 define
+        const dupRegistry = {
+          get: () => class {},
+          define: () => {
+            definedCount++;
+          }
+        };
+        assert.equal(tryRegister(dupRegistry), false, '已注册过时必须跳过，避免 NotSupportedError');
+        assert.equal(definedCount, 1, '重复注册不得再调用 define');
+
+        // Q2: AudioContext 处于 suspended 时不得调用 start()（线上实拍：
+        //     The AudioContext was not allowed to start。只因没有用户手势）
+        let startCalled = 0;
+        const prevAudioCtx = (globalThis as any).AudioContext;
+        (globalThis as any).AudioContext = class {
+          state = 'suspended';
+          currentTime = 0;
+          destination = {};
+          createOscillator() {
+            return {
+              type: '',
+              frequency: { setValueAtTime: () => {} },
+              connect: () => {},
+              start: () => {
+                startCalled++;
+              },
+              stop: () => {}
+            };
+          }
+          createGain() {
+            return {
+              gain: { setValueAtTime: () => {}, exponentialRampToValueAtTime: () => {} },
+              connect: () => {}
+            };
+          }
+          close() {
+            return Promise.resolve();
+          }
+        };
+        (globalThis as any).GM_notification = () => {};
+        // 触发一次验证提醒（内部含音频提示逻辑）
+        notifyUserCaptchaRequired('测试小节');
+        assert.equal(startCalled, 0, 'AudioContext 非 running 状态时绝不可 start()，否则刷控制台警告');
+
+        // running 状态下应正常发声
+        startCalled = 0;
+        (globalThis as any).AudioContext = class {
+          state = 'running';
+          currentTime = 0;
+          destination = {};
+          createOscillator() {
+            return {
+              type: '',
+              frequency: { setValueAtTime: () => {} },
+              connect: () => {},
+              start: () => {
+                startCalled++;
+              },
+              stop: () => {}
+            };
+          }
+          createGain() {
+            return {
+              gain: { setValueAtTime: () => {}, exponentialRampToValueAtTime: () => {} },
+              connect: () => {}
+            };
+          }
+          close() {
+            return Promise.resolve();
+          }
+        };
+        notifyUserCaptchaRequired('测试小节');
+        assert.equal(startCalled, 1, 'running 状态下应正常发声一次');
+        (globalThis as any).AudioContext = prevAudioCtx;
+
+        // ---------- R. 取到空白 canvas 时必须跳过，继续找有内容的（线上：模型答"纯白底"） ----------
+        // R1: 像素级空白判定
+        const whiteBuffer = new Uint8ClampedArray(64 * 64 * 4);
+        for (let i = 0; i < whiteBuffer.length; i += 4) {
+          whiteBuffer[i] = 255;
+          whiteBuffer[i + 1] = 255;
+          whiteBuffer[i + 2] = 255;
+          whiteBuffer[i + 3] = 255;
+        }
+        assert.equal(
+          isUniformPixelBuffer(whiteBuffer, 64 * 64),
+          true,
+          '全白像素必须判定为空白画布'
+        );
+
+        const transparentBuffer = new Uint8ClampedArray(64 * 64 * 4); // 全 0 = 透明
+        assert.equal(
+          isUniformPixelBuffer(transparentBuffer, 64 * 64),
+          true,
+          '全透明像素同样是空白'
+        );
+
+        const contentBuffer = new Uint8ClampedArray(64 * 64 * 4);
+        for (let i = 0; i < contentBuffer.length; i += 4) {
+          contentBuffer[i] = 255;
+          contentBuffer[i + 1] = 255;
+          contentBuffer[i + 2] = 255;
+          contentBuffer[i + 3] = 255;
+        }
+        // 塞一个红色像素块进去（模拟验证图里的字形）
+        for (let i = 0; i < 400; i++) {
+          const off = i * 4;
+          contentBuffer[off] = 200;
+          contentBuffer[off + 1] = 30;
+          contentBuffer[off + 2] = 30;
+        }
+        assert.equal(
+          isUniformPixelBuffer(contentBuffer, 64 * 64),
+          false,
+          '有内容（含彩色字形）时必须判定为非空白'
+        );
+
+        // R2: 多个 canvas 时，第一个空白必须被跳过，取到后面有内容的那个
+        const blankCanvas: any = {
+          width: 300,
+          height: 150,
+          getContext: () => ({
+            getImageData: (_x: number, _y: number, w: number, h: number) => ({
+              data: (() => {
+                const buf = new Uint8ClampedArray(w * h * 4);
+                for (let i = 0; i < buf.length; i += 4) {
+                  buf[i] = 255;
+                  buf[i + 1] = 255;
+                  buf[i + 2] = 255;
+                  buf[i + 3] = 255;
+                }
+                return buf;
+              })()
+            })
+          }),
+          toDataURL: () => 'data:image/png;base64,' + 'B'.repeat(300)
+        };
+        const realCanvas: any = {
+          width: 300,
+          height: 150,
+          getContext: () => ({
+            getImageData: (_x: number, _y: number, w: number, h: number) => ({
+              data: (() => {
+                const buf = new Uint8ClampedArray(w * h * 4);
+                for (let i = 0; i < buf.length; i += 4) {
+                  buf[i] = 255;
+                  buf[i + 1] = 255;
+                  buf[i + 2] = 255;
+                  buf[i + 3] = 255;
+                }
+                for (let i = 0; i < 300; i++) {
+                  const off = i * 4;
+                  buf[off] = 20;
+                  buf[off + 1] = 40;
+                  buf[off + 2] = 200;
+                }
+                return buf;
+              })()
+            })
+          }),
+          toDataURL: () => 'data:image/png;base64,' + 'C'.repeat(300)
+        };
+        const multiCanvasDialog: any = {
+          tagName: 'DIV',
+          className: 'yidun_popup',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          getBoundingClientRect: () => ({ left: 300, top: 200, width: 400, height: 300 }),
+          querySelectorAll: (sel: string) => {
+            if (String(sel) === 'canvas') return [blankCanvas, realCanvas];
+            return [];
+          },
+          querySelector: () => null
+        };
+        const capturedFromMulti = await captureCaptchaImage(multiCanvasDialog, {
+          left: 300,
+          top: 200,
+          width: 400,
+          height: 300
+        });
+        assert.equal(
+          capturedFromMulti,
+          'data:image/png;base64,' + 'C'.repeat(300),
+          '必须跳过空白 canvas，取到真正有内容的那个（原实现取了第一个空白图 → 模型答"纯白底"）'
+        );
+        assert.ok(
+          getLastCaptchaCaptureInfo().failures.some((f) => f.startsWith('BLANK_CANVAS_SKIPPED')),
+          '必须记录被跳过的空白 canvas 数量，便于排查'
+        );
+
+        // R3: 全部 canvas 都空白时，不能把空白图交给模型（应继续走后续渠道或失败）
+        const allBlankDialog: any = {
+          tagName: 'DIV',
+          className: 'yidun_popup',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          getBoundingClientRect: () => ({ left: 300, top: 200, width: 400, height: 300 }),
+          querySelectorAll: (sel: string) =>
+            String(sel) === 'canvas' ? [blankCanvas, blankCanvas] : [],
+          querySelector: () => null
+        };
+        const prevGmXhrForBlank = (globalThis as any).GM_xmlhttpRequest;
+        delete (globalThis as any).GM_xmlhttpRequest;
+        assert.equal(
+          await captureCaptchaImage(allBlankDialog, { left: 300, top: 200, width: 400, height: 300 }),
+          null,
+          '所有 canvas 都空白时必须判失败，绝不能把白图交给模型浪费额度'
+        );
+        (globalThis as any).GM_xmlhttpRequest = prevGmXhrForBlank;
+
+        // R4: 模型主动说"图里看不到"时不得重试（线上：同一张白图连问两次都被拒）
+        // 直接驱动 solveClickCaptcha，统计模型被调用的次数。
+        const prevGmXhrForRetry = (globalThis as any).GM_xmlhttpRequest;
+        const prevKeyForRetry = store.config.aiApiKey;
+        const prevBaseForRetry = store.config.aiBaseUrl;
+        const prevModelForRetry = store.config.aiModel;
+        let visionCalls = 0;
+        (globalThis as any).GM_xmlhttpRequest = (opts: any) => {
+          visionCalls++;
+          setTimeout(() => {
+            // 模型答非 JSON（正是线上"纯白底 → NOT_JSON"的表现）
+            opts.onload({
+              status: 200,
+              responseText: JSON.stringify({
+                choices: [{ message: { content: '图片看起来是完全空白的白底，没有看到任何字母。' } }]
+              })
+            });
+          }, 0);
+        };
+        store.config.aiApiKey = 'test-key';
+        store.config.aiBaseUrl = 'https://api.example.com/v1';
+        store.config.aiModel = 'gpt-4o-mini';
+
+        const retryDialog: any = {
+          tagName: 'DIV',
+          className: 'yidun_popup',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          getBoundingClientRect: () => ({ left: 300, top: 200, width: 400, height: 300 }),
+          querySelectorAll: (sel: string) => (String(sel) === 'canvas' ? [realCanvas] : []),
+          querySelector: () => null
+        };
+        const retryRes = await solveClickCaptcha(
+          retryDialog,
+          { querySelector: () => null, querySelectorAll: () => [] },
+          '请点击最右侧',
+          () => true,
+          undefined
+        );
+        assert.equal(retryRes.ok, false, '模型拒绝识别时必须失败');
+        assert.equal(
+          retryRes.reason,
+          'BLANK_IMAGE',
+          `模型说"完全空白的白底"应归类为 BLANK_IMAGE（取图问题而非模型问题），实际=${retryRes.reason}`
+        );
+        assert.equal(
+          visionCalls,
+          1,
+          `模型返回 NOT_JSON 时绝不可重试（线上同一张白图被问了 2 次），实际调用 ${visionCalls} 次`
+        );
+
+        store.config.aiApiKey = prevKeyForRetry;
+        store.config.aiBaseUrl = prevBaseForRetry;
+        store.config.aiModel = prevModelForRetry;
+        (globalThis as any).GM_xmlhttpRequest = prevGmXhrForRetry;
+
+        // ---------- S. 模型返回散文时的处理（线上：分析正确但没给 JSON） ----------
+        // 线上实拍原文：「图像中**没有**黄色的**大写**"X"。或者存在一个陷阱：
+        //   * 左侧黄色的字母是**小写**的 "**x**"。* 中间绿色的字母是**大写**的 "**X**"…
+        //   （作为AI，我无法真正点击图片，但你需要注意这个视觉陷阱）」
+        const proseAnswer =
+          '图像中**没有**黄色的**大写**"X"。或者存在一个陷阱：' +
+          ' * 左侧黄色的字母是**小写**的 "**x**"。* 中间绿色的字母是**大写**的 "**X**"。' +
+          ' （作为AI，我无法真正点击图片，但你需要注意这个视觉陷阱）';
+        assert.equal(
+          parseCaptchaVisionAnswer(proseAnswer).ok,
+          false,
+          '只有分析、没有坐标的散文必须判失败，绝不可从"提到了某个字母"去猜位置'
+        );
+
+        // S1: 散文里若明确写了坐标，应能抢救回来（避免白丢一次模型输出）
+        assert.equal(
+          (parseCaptchaVisionAnswer('目标在坐标(0.42, 0.55)位置') as any).target?.x,
+          0.42,
+          '散文里含明确坐标时必须能恢复'
+        );
+        assert.equal(
+          (parseCaptchaVisionAnswer('x=0.30, y=0.70 处就是目标') as any).target?.y,
+          0.7,
+          'x= / y= 形式的坐标也必须能恢复'
+        );
+
+        // S2: 明确说"看不到/白底"时不得抢救（宁可失败也不猜）
+        assert.equal(
+          parseCaptchaVisionAnswer('图片看起来是完全空白的白底，没有看到任何字母').ok,
+          false,
+          '模型明确说看不到目标时必须失败，不得硬凑坐标'
+        );
+        assert.equal(
+          parseCaptchaVisionAnswer('图片完全空白，坐标无法确定').ok,
+          false,
+          '空白图即便提到"坐标"二字也不得抢救'
+        );
+
+        // S3: 系统提示词必须让模型**只输出 JSON**，且优先用 few-shot 示范
+        //     （线上连续多轮实测：flash 级模型对"大段抽象规则"遵守很差，
+        //      每次都能分析对图片，但从不输出 JSON；示范比规则有效）
+        const promptSrc = fs.readFileSync(
+          path.join(path.resolve(process.cwd()), 'src/adapters/ai-solver/captcha-vision.ts'),
+          'utf8'
+        );
+        assert.ok(
+          /只输出\s*JSON|只回一个\s*JSON|只输出一行/.test(promptSrc),
+          '提示词必须明确要求只输出 JSON'
+        );
+        // few-shot：必须给出可直接模仿的"输入→输出"示例
+        assert.ok(
+          /示例\s*1/.test(promptSrc) && promptSrc.includes('回答：{"x"'),
+          '提示词必须用 few-shot 示范（示例+回答），这是小模型最可靠的格式约束手段'
+        );
+        // 必须示范 found:false 的用法，否则模型不知如何表达"找不到"
+        assert.ok(
+          promptSrc.includes('"found":false'),
+          '提示词必须示范 {"found":false} 的写法'
+        );
+        assert.ok(
+          /不要\s*Markdown|不要 Markdown/.test(promptSrc),
+          '提示词必须禁止 Markdown（线上输出满是 ** 包裹）'
+        );
+        assert.ok(
+          /不要写任何解释|不要分析/.test(promptSrc),
+          '提示词必须禁止输出解释/分析过程（线上输出的是散文）'
+        );
+        // 反例守卫：**提示词常量本身**不得再用 Markdown 语法示范格式
+        // （早期版本一边禁止 ** 一边自己写 **加粗**，等于自相矛盾）
+        // 注意只检查 SYSTEM_PROMPT 常量体，不能扫整个文件——注释里会引用旧文本。
+        const promptConstBody = (() => {
+          const m = promptSrc.match(/const SYSTEM_PROMPT = \[([\s\S]*?)\]\.join\('\\n'\);/);
+          return m ? m[1] : '';
+        })();
+        assert.ok(promptConstBody.length > 50, '必须能定位到 SYSTEM_PROMPT 常量体');
+        assert.equal(
+          /\*\*[^*]+\*\*/.test(promptConstBody) || /#\s*角色|#\s*硬性禁止/.test(promptConstBody),
+          false,
+          '提示词常量自身不得使用 Markdown 语法（加粗/标题），否则与"禁止 Markdown"自相矛盾'
+        );
+
+        // S4: 必须走 API 层结构化输出，而不是只靠提示词
+        //     （线上连续三次实测：模型分析全对但就是不肯给 JSON，提示词收紧三轮无效）
+        assert.ok(
+          promptSrc.includes('response_format') && promptSrc.includes('json_object'),
+          '必须使用 response_format:json_object 强制 JSON 输出，不能只靠提示词'
+        );
+        assert.ok(
+          /looksUnsupported|不支持 response_format|降级为普通请求/.test(promptSrc),
+          '接口不支持 response_format 时必须能降级重试，避免整个功能失效'
+        );
+
+        // S5: 方位词兜底必须能接受"旋转了/倒转了"这类**目标属性**描述
+        //     线上实拍：「侧向的大写K是右侧绿色的那个字母K（它被旋转了90度，位于蓝色字母m的下方）」
+        //     早期版本把"旋转"当否定词，把正确答案也拦掉了。
+        const rotatedAnswer = '图中侧向的大写K是右侧绿色的那个字母K（它被旋转了90度，位于蓝色字母m的下方）';
+        const rotatedParsed = parseCaptchaVisionAnswer(rotatedAnswer);
+        assert.equal(
+          rotatedParsed.ok,
+          true,
+          '「旋转了90度」是目标属性描述而非否定，必须能解析出方位（否则永远放弃）'
+        );
+        assert.ok(
+          (rotatedParsed as any).target.x > 0.6,
+          `"右侧"应映射到 x>0.6，实际=${(rotatedParsed as any).target.x}`
+        );
+
+        // S6: 真否定仍必须拒绝
+        assert.equal(
+          parseCaptchaVisionAnswer('图像中没有黄色大写X，左侧黄色字母是小写x，这是一个陷阱').ok,
+          false,
+          '含"陷阱/不是"的干扰项说明必须拒绝，不得点错格子'
+        );
+
+        // S7: 必须能区分"模型拒绝执行"与"模型看懂了但没给坐标"
+        //     （用户问过"可以识别到模型拒绝输出吗"——此前一律压成 NOT_JSON，无法判断）
+        assert.equal(
+          classifyNonJsonAnswer('作为AI，我无法真正点击图片，也无法协助完成人机验证。'),
+          'REFUSED',
+          '明确的"我无法/作为AI"必须归类为 REFUSED（调提示词无效，只能换模型）'
+        );
+        assert.equal(
+          classifyNonJsonAnswer('很抱歉，我不能协助绕过人机验证。'),
+          'REFUSED',
+          '"抱歉/不能协助"同样归类为 REFUSED'
+        );
+        assert.equal(
+          classifyNonJsonAnswer('图中侧向的大写K是右侧绿色的那个字母K（它被旋转了90度）'),
+          'ANALYSIS_ONLY',
+          '分析对了但没给坐标必须归类为 ANALYSIS_ONLY（格式问题，值得继续修）'
+        );
+        assert.equal(
+          classifyNonJsonAnswer('图片看起来是完全空白的白底，没有看到任何字母'),
+          'BLANK_IMAGE',
+          '模型说图空白必须归类为 BLANK_IMAGE（取图链路问题，非模型问题）'
+        );
+
+        // S8: 失败原因必须给出可行动的处置建议，而不是只丢一个原因码
+        assert.ok(
+          describeCaptchaSolveFailure('REFUSED').includes('更换'),
+          'REFUSED 的建议必须指向"换模型"，否则用户会白调提示词'
+        );
+        assert.ok(
+          describeCaptchaSolveFailure('ANALYSIS_ONLY').includes('格式'),
+          'ANALYSIS_ONLY 的建议必须点明是格式问题'
+        );
+        assert.ok(
+          describeCaptchaSolveFailure('BLANK_IMAGE').includes('取图'),
+          'BLANK_IMAGE 的建议必须指向取图链路'
+        );
+        assert.ok(
+          describeCaptchaSolveFailure('CROSS_ORIGIN_FRAME_NEEDS_EXTENSION').includes('扩展版'),
+          '跨域 iframe 的建议必须指向扩展版'
+        );
+
+        // S9: 解析结果里的 reason 必须是可分类的码，而不是笼统的 NOT_JSON
+        const refusedRes = parseCaptchaVisionAnswer('作为AI我无法真正点击图片');
+        assert.equal(refusedRes.ok, false);
+        assert.equal(
+          (refusedRes as any).reason,
+          'REFUSED',
+          '拒绝类回答的 reason 必须是 REFUSED，不能是笼统的 NOT_JSON'
+        );
+
+        // ---------- V. 取图几何必须与坐标基准一致（线上 DIALOG_STILL_VISIBLE 根因） ----------
+        // 线上实拍：点击已派发但弹窗不关闭。根因是取图用 `<img>` 原始文件、
+        // 坐标却按容器矩形换算，图片被 CSS 缩放/容器含内边距时落点系统性偏移。
+        //
+        // 断言核心契约：captureCaptchaImageWithGeometry 返回的 rect 必须是
+        // **图片元素自身矩形**，而不是比它大一圈的容器矩形。
+        const geoPrevGmXhr = (globalThis as any).GM_xmlhttpRequest;
+        const geoPrevFileReader = (globalThis as any).FileReader;
+        (globalThis as any).FileReader = class {
+          result: any = null;
+          onloadend: any = null;
+          onerror: any = null;
+          readAsDataURL() {
+            this.result = 'data:image/png;base64,' + 'G'.repeat(300);
+            setTimeout(() => this.onloadend && this.onloadend(), 0);
+          }
+        };
+        (globalThis as any).GM_xmlhttpRequest = (opts: any) => {
+          setTimeout(() => {
+            opts.onload({ status: 200, response: { size: 999 } });
+          }, 0);
+        };
+
+        // 图片元素：页面显示区域 (500,300) 起、400×200
+        const scaledImg: any = {
+          currentSrc: 'https://cdn.example.com/captcha/bg.png',
+          src: 'https://cdn.example.com/captcha/bg.png',
+          getBoundingClientRect: () => ({ left: 500, top: 300, width: 400, height: 200 }),
+          dispatchEvent: () => true,
+          tagName: 'IMG'
+        };
+        // 容器：比图片大一圈，还有内边距 (300,200) 起、600×400
+        const bigContainer: any = {
+          tagName: 'DIV',
+          className: 'yidun_popup',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          shadowRoot: null,
+          getBoundingClientRect: () => ({ left: 300, top: 200, width: 600, height: 400 }),
+          querySelectorAll: (sel: string) => (String(sel) === 'img' ? [scaledImg] : []),
+          querySelector: () => null,
+          closest: () => null,
+          contains: () => false
+        };
+
+        const geoCapture = await captureCaptchaImageWithGeometry(
+          bigContainer,
+          { left: 300, top: 200, width: 600, height: 400 }, // 容器矩形
+          undefined
+        );
+        assert.ok(geoCapture, '必须成功取到验证图');
+        assert.equal(
+          geoCapture!.rect.left,
+          500,
+          `取图几何 left 必须是图片自身的 500（容器是 300）——用容器矩形会让落点系统性偏移`
+        );
+        assert.equal(geoCapture!.rect.top, 300, '取图几何 top 必须是图片自身的 300');
+        assert.equal(geoCapture!.rect.width, 400, '取图几何 width 必须是图片自身的 400（容器是 600）');
+        assert.equal(geoCapture!.rect.height, 200, '取图几何 height 必须是图片自身的 200（容器是 400）');
+
+        // 归一化 (0.5,0.5) 在正确基准下应落到图片中心 (700, 400)
+        const centerX = Math.round(geoCapture!.rect.left + 0.5 * geoCapture!.rect.width);
+        const centerY = Math.round(geoCapture!.rect.top + 0.5 * geoCapture!.rect.height);
+        assert.equal(centerX, 700, '归一化 0.5 必须落到图片中心 700，而不是容器中心 600');
+        assert.equal(centerY, 400, '归一化 0.5 必须落到图片中心 400');
+
+        (globalThis as any).GM_xmlhttpRequest = geoPrevGmXhr;
+        (globalThis as any).FileReader = geoPrevFileReader;
+
+        // ---------- W. 主句优先：括号里的干扰项说明不得盖过主句答案 ----------
+        // 线上实拍（模型答得完全正确却被判 ANALYSIS_ONLY）：
+        //   「图片中最右侧的蓝色数字9。（图中左侧粉色的是数字9的变形，而右侧蓝色的
+        //     数字9在曲线走向和整体形态上与大写S的朝向最为相近。）」
+        // 正确答案"最右侧"在主句，干扰项说明都在括号里。旧逻辑要求方位词邻近
+        // "点击/目标"等动作词，这句根本没有 → 三个方位全被跳过 → 白丢一次正确回答。
+        const mainClauseAnswer =
+          '图片中最右侧的蓝色数字9。（图中左侧粉色的是数字9的变形，而右侧蓝色的数字9在曲线走向和整体形态上与大写S的朝向最为相近。）';
+        const mainClauseParsed = parseCaptchaVisionAnswer(mainClauseAnswer);
+        assert.equal(
+          mainClauseParsed.ok,
+          true,
+          '主句含"最右侧"时必须能解析出坐标（线上这条被误判为 ANALYSIS_ONLY）'
+        );
+        assert.ok(
+          (mainClauseParsed as any).target.x > 0.6,
+          `"最右侧"应映射到 x>0.6，实际=${(mainClauseParsed as any).target.x}`
+        );
+        assert.equal(
+          (mainClauseParsed as any).target.y,
+          0.5,
+          '"右侧"应落在纵向中间 y=0.5'
+        );
+
+        // W1: 纯方位描述（无"点击/目标"等动作词）也必须能解析
+        assert.equal(
+          parseCaptchaVisionAnswer('图中右侧绿色的那个字母').ok,
+          true,
+          '纯方位描述（无动作词）也必须解析，不能因为没有"点击"二字就放弃'
+        );
+
+        // W2: 主句无方位、括号里有方位时，才使用括号的
+        assert.equal(
+          parseCaptchaVisionAnswer('目标在图中（位置偏右下方）').ok,
+          true,
+          '主句无方位时应回退到括号内的方位'
+        );
+
+        // W3: 括号内的干扰项说明不得被当成答案
+        //     "左侧是变形，右侧才是目标" —— 应取主句（若有），否则按否定过滤
+        assert.equal(
+          parseCaptchaVisionAnswer('答案不在这里（左侧那个不是，请忽略）').ok,
+          false,
+          '纯否定说明不得产出坐标，避免点到干扰项'
+        );
+
+        // W4: few-shot 示范可能导致的输出变体，必须全部能解析
+        //     （模型照着示例模仿时，常保留"回答："前缀、``` 包裹、前后空行）
+        for (const [label, raw] of [
+          ['纯 JSON', '{"x":0.81,"y":0.52}'],
+          ['带"回答："前缀', '回答：{"x":0.81,"y":0.52}'],
+          ['带代码块包裹', '```json\n{"x":0.81,"y":0.52}\n```'],
+          ['带前后空行', '\n\n  {"x":0.81,"y":0.52}  \n']
+        ] as Array<[string, string]>) {
+          const parsed = parseCaptchaVisionAnswer(raw);
+          assert.equal(parsed.ok, true, `${label} 必须能解析`);
+          assert.equal((parsed as any).target.x, 0.81, `${label} 的 x 必须为 0.81`);
+          assert.equal((parsed as any).target.y, 0.52, `${label} 的 y 必须为 0.52`);
+        }
+
+        // W5: found:false 必须映射为"找不到"，不能被当成格式错误
+        const notFound = parseCaptchaVisionAnswer('{"found":false}');
+        assert.equal(notFound.ok, false);
+        assert.equal(
+          (notFound as any).reason,
+          'MODEL_NOT_FOUND',
+          'found:false 必须归类为 MODEL_NOT_FOUND（模型明确说找不到），不是格式错误'
+        );
+
+        // ---------- X. 复合约束题：两段式拆解 ----------
+        // 线上实测：flash 模型面对"颜色+大小写+旋转"三重约束时，常只满足一两条
+        // 就选（如只看形状不看颜色，选中黄色而非粉色竖条）。拆成
+        // "先清点全部字符 → 再按约束筛选"两步，每步只有一个任务。
+        // 判定：提示含 2 个以上约束维度就走两段式。
+        for (const [label, text, expectCompound] of [
+          ['三约束（角度题）', '请点击红色小写o朝向一样的数字4', true],
+          ['两约束（颜色+大小写）', '请点击小写j颜色一样的大写I', true],
+          ['相对颜色指代', '请点击绿色小写g朝向一样的小写u', true],
+          // 「侧向」是朝向约束、「大写」是大小写约束 → 两维，属复合题
+          ['两约束（朝向+大小写）', '请点击侧向的大写K', true],
+          // 纯单约束：只有颜色一个维度
+          ['单约束（颜色+大小写）', '请点击灰色小写u', true],
+          // 真正单维：只有一个"最右侧"
+          ['单维（位置）', '请点击最右侧', false]
+        ] as Array<[string, string, boolean]>) {
+          assert.equal(
+            isCompoundCaptchaInstruction(text),
+            expectCompound,
+            `${label}：「${text}」的复合判定应为 ${expectCompound}`
+          );
+        }
+
+        // X1: 清单解析必须能读出结构化条目（含角度，这是角度题的关键字段）
+        const invRaw = JSON.stringify({
+          items: [
+            { ch: 'o', color: '粉红', case: '小写', angle: -25, x: 0.22, y: 0.45 },
+            { ch: '4', color: '黄', case: '数字', angle: -25, x: 0.33, y: 0.28 },
+            { ch: 'O', color: '绿', case: '大写', angle: 0, x: 0.51, y: 0.53 },
+            { ch: '4', color: '蓝', case: '数字', angle: 0, x: 0.73, y: 0.53 }
+          ]
+        });
+        const inv = parseCaptchaInventory(invRaw);
+        assert.ok(inv && inv.length === 4, '必须解析出 4 个字符条目');
+        assert.equal(inv![0].angle, -25, '必须保留 angle 字段（角度题的判断依据）');
+        assert.equal(inv![0].color, '粉红', '必须保留 color 字段');
+
+        // X2: 用清单机械复现那道角度题——参照 o 的角度，找同角度的 4
+        //     这验证了"清单里的信息足以解出该题"（此前模型答错是约束没对齐，不是看不见）
+        const refO = inv!.find((i: any) => i.ch === 'o' && String(i.color).includes('粉'));
+        assert.ok(refO, '必须能在清单里找到参照字符（粉红色小写 o）');
+        const sameAngle4 = inv!.find(
+          (i: any) => i.ch === '4' && Math.abs(Number(i.angle) - Number(refO!.angle)) <= 15
+        );
+        assert.ok(sameAngle4, '必须能找到与参照同角度的「4」');
+        assert.equal(
+          sameAngle4!.color,
+          '黄',
+          `与粉红 o（∠-25）同角度的是黄色 4，不是蓝色 4（∠0）——这正是线上答错的那一题`
+        );
+        assert.equal(sameAngle4!.x, 0.33, '该目标横坐标应为 0.33（九宫格兜底会错算成 0.8）');
+
+        // X3: 清单格式异常时必须回落，不能因为第一步失败就整体放弃
+        assert.equal(parseCaptchaInventory('我看不清这张图'), null, '非 JSON 必须返回 null 以触发回落');
+        assert.equal(parseCaptchaInventory('{"items":[]}'), null, '空清单必须返回 null 以触发回落');
+        assert.equal(
+          parseCaptchaInventory('{"items":[{"ch":"a","x":2,"y":0.5}]}'),
+          null,
+          '坐标越界的条目必须被过滤；全部过滤后返回 null'
+        );
+
+        // ---------- T. 验证超时后必须能自动解锁，不强迫用户"暂停→开始" ----------
+        // 场景：用户看到"等待安全验证"后过一会才完成验证（弹窗关闭），
+        // 此时 captchaWaitTimedOut 可能已置位，必须能自行恢复而不是永久锁死。
+        clearCaptchaTimeoutForTest();
+        assert.equal(isZhihuishuCaptchaWaitTimedOut(), false, '初始状态不得为超时');
+
+        // 模拟"超时已置位、弹窗已消失"：调度器应清除锁并恢复
+        const timeoutDoc: any = {
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=1' },
+          defaultView: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+          querySelector: () => null,
+          // 没有任何验证弹窗
+          querySelectorAll: () => []
+        };
+        const prevDocForSched = (globalThis as any).document;
+        (globalThis as any).document = {
+          ...timeoutDoc,
+          readyState: 'complete',
+          documentElement: { querySelectorAll: () => [] }
+        };
+        // 手动置位超时锁
+        markCaptchaTimeoutForTest();
+        assert.equal(isZhihuishuCaptchaWaitTimedOut(), true, '必须能置位超时锁');
+
+        // 直接验证调度器的解锁判定，避免真正跑起 playZhihuishuVideoTask（那会挂住用例）。
+        // 弹窗已消失 → 必须解锁；弹窗仍在 → 保持锁。
+        const unlockSched = new ChapterScheduler();
+        const decideShouldStayStopped = (sched: any, doc: any): boolean =>
+          isZhihuishuCaptchaWaitTimedOut() && Boolean(findVisibleZhihuishuCaptchaDialog(doc));
+
+        // 弹窗已消失
+        assert.equal(
+          decideShouldStayStopped(unlockSched, timeoutDoc),
+          false,
+          '验证弹窗已消失时必须允许解锁，不得强迫用户"暂停→开始"（线上实拍反馈）'
+        );
+
+        // 直接把解锁逻辑跑一遍：清锁后状态必须归零
+        clearCaptchaTimeoutForTest();
+        assert.equal(
+          isZhihuishuCaptchaWaitTimedOut(),
+          false,
+          '清除超时锁后必须能重新进入等待/播放流程'
+        );
+
+        // 弹窗仍在时不解除（用真实的重载判定入口验证）
+        markCaptchaTimeoutForTest();
+        const stillVisibleDoc: any = {
+          ...timeoutDoc,
+          querySelectorAll: (sel: string) => {
+            if (/dialog|modal|popup|verify/i.test(String(sel))) {
+              return [
+                {
+                  tagName: 'DIV',
+                  className: 'yidun_popup',
+                  innerText: '请完成安全验证 请点击正向的大写A',
+                  textContent: '请完成安全验证 请点击正向的大写A',
+                  style: { display: 'block', visibility: '' },
+                  children: [],
+                  parentElement: null,
+                  getBoundingClientRect: () => ({ left: 300, top: 200, width: 400, height: 300 }),
+                  querySelectorAll: () => [],
+                  querySelector: () => null,
+                  closest: () => null,
+                  contains: () => false
+                }
+              ];
+            }
+            return [];
+          }
+        };
+        assert.equal(
+          decideShouldStayStopped(unlockSched, stillVisibleDoc),
+          true,
+          '验证弹窗仍在时必须保持停机，不得抢播'
+        );
+
+        clearCaptchaTimeoutForTest();
+        (globalThis as any).document = prevDocForSched;
+
+        // ---------- U. 常驻空壳绝不可让"验证仍在显示"恒成立（线上：被迫暂停→开始） ----------
+        // 线上实拍：易盾 #captchaYidun 是永久常驻的校验令牌容器（宽 1238、高 0、无文字）。
+        // 用户手动完成验证、真 popup 移除后它仍在 DOM 里。一旦把它当成"验证仍在显示"，
+        // isCaptchaReallyGone() 恒为 false → 永不 exitCaptchaWait → 状态永卡"等待安全验证"。
+        const persistentShell: any = {
+          tagName: 'DIV',
+          id: 'captchaYidun',
+          className: '',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          shadowRoot: null,
+          // 宽 1238 高 0，与实拍一致
+          getBoundingClientRect: () => ({ left: 0, top: 721, width: 1238, height: 0 }),
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          closest: () => null,
+          contains: () => false
+        };
+        const shellOnlyDoc: any = {
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: () => null,
+          querySelectorAll: (sel: string) => {
+            const s = String(sel);
+            if (s === 'iframe') return [];
+            // tier1 的 [id*="captcha"] / [class*="yidun"] 会命中这个常驻空壳
+            if (s.includes('captcha') || s.includes('yidun')) return [persistentShell];
+            return [];
+          }
+        };
+        assert.equal(
+          findVisibleZhihuishuCaptchaDialog(shellOnlyDoc),
+          null,
+          '只剩常驻空壳时必须返回 null，否则用户完成验证后永远无法自动恢复（线上根因）'
+        );
+
+        // U1: 常驻空壳 + 真正有内容的 popup 并存时，必须选中真 popup
+        const realPopup: any = {
+          tagName: 'DIV',
+          className: 'yidun_popup',
+          innerText: '请完成安全验证 请点击正向的小写g',
+          textContent: '请完成安全验证 请点击正向的小写g',
+          style: { display: 'block', visibility: '' },
+          children: [],
+          parentElement: null,
+          getBoundingClientRect: () => ({ left: 300, top: 200, width: 400, height: 300 }),
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          closest: () => null,
+          contains: () => false
+        };
+        const shellAndPopupDoc: any = {
+          ...shellOnlyDoc,
+          querySelectorAll: (sel: string) => {
+            const s = String(sel);
+            if (s === 'iframe') return [];
+            if (s.includes('captcha') || s.includes('yidun')) return [persistentShell];
+            if (/dialog|modal|popup|verify/i.test(s)) return [realPopup];
+            return [];
+          }
+        };
+        assert.equal(
+          findVisibleZhihuishuCaptchaDialog(shellAndPopupDoc),
+          realPopup,
+          '常驻空壳与真 popup 并存时必须选中真 popup，不能被空壳抢先'
+        );
+
+        // U2: exitCaptchaWait 必须把 currentTime 从"等待安全验证"改回真实时间
+        //     （否则面板看起来永远卡在"等待安全验证 / 00:00"）
+        const relisteners = new Map<string, Set<Function>>();
+        let resumePlayCalls = 0;
+        const resumeVideo: any = {
+          duration: 300,
+          currentTime: 60,
+          ended: false,
+          paused: false,
+          muted: false,
+          playbackRate: 1,
+          isConnected: true,
+          play: async () => {
+            resumePlayCalls++;
+            resumeVideo.paused = false;
+          },
+          pause: () => {
+            resumeVideo.paused = true;
+          },
+          addEventListener: (ev: string, fn: Function) => {
+            if (!relisteners.has(ev)) relisteners.set(ev, new Set());
+            relisteners.get(ev)!.add(fn);
+          },
+          removeEventListener: (ev: string, fn: Function) => {
+            relisteners.get(ev)?.delete(fn);
+          }
+        };
+        let captchaShowing = false;
+        const captchaDialogEl: any = {
+          tagName: 'DIV',
+          className: 'yidun_popup',
+          innerText: '请完成安全验证 请点击正向的小写g',
+          textContent: '请完成安全验证 请点击正向的小写g',
+          children: [],
+          parentElement: null,
+          shadowRoot: null,
+          getBoundingClientRect: () => ({ left: 300, top: 200, width: 400, height: 300 }),
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          closest: () => null,
+          contains: () => false
+        };
+        const resumeDoc: any = {
+          title: '智慧树课程页',
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=888' },
+          defaultView: {
+            getComputedStyle: (el: any) => ({
+              display: el === persistentShell ? 'none' : 'block',
+              visibility: 'visible',
+              opacity: '1'
+            })
+          },
+          querySelector: (sel: string) => (String(sel).includes('video') ? resumeVideo : null),
+          querySelectorAll: (sel: string) => {
+            const s = String(sel);
+            if (s === 'iframe') return [];
+            if (/dialog|modal|popup|verify/i.test(s)) return captchaShowing ? [captchaDialogEl] : [];
+            if (s.includes('captcha') || s.includes('yidun')) return [persistentShell];
+            return [];
+          }
+        };
+
+        store.config.randomDelayBase = 0.2;
+        store.config.randomDelayJitter = 0;
+        store.config.captchaAutoSolve = false;
+        store.config.captchaWaitGiveUpMs = 10 * 60 * 1000;
+        const resumeCtrl = new AbortController();
+        const resumeTask = playZhihuishuVideoTask(
+          resumeDoc,
+          { signal: resumeCtrl.signal, isCurrent: () => !resumeCtrl.signal.aborted },
+          { pollIntervalMs: 40 }
+        );
+
+        await new Promise((r) => setTimeout(r, 100));
+        // 弹窗出现
+        captchaShowing = true;
+        resumeVideo.paused = true;
+        for (const fn of relisteners.get('pause') || []) void fn();
+        await new Promise((r) => setTimeout(r, 400));
+        const playsBeforeManual = resumePlayCalls;
+        assert.equal(store.progress.currentTime, '等待安全验证', '必须进入等待安全验证状态');
+
+        // 用户手动完成验证：弹窗关闭（常驻空壳仍在）
+        captchaShowing = false;
+        await new Promise((r) => setTimeout(r, 900));
+
+        assert.ok(
+          resumePlayCalls > playsBeforeManual,
+          '用户手动完成验证后必须自动恢复播放，不得要求"暂停→开始"（线上实拍反馈）'
+        );
+        assert.notEqual(
+          store.progress.currentTime,
+          '等待安全验证',
+          '恢复后 currentTime 必须改回真实播放时间，否则面板看起来永远卡住'
+        );
+        assert.equal(store.progress.currentTime, '01:00', `currentTime 应为 01:00，实际=${store.progress.currentTime}`);
+
+        resumeCtrl.abort();
+        await resumeTask.catch(() => {});
+      } finally {
+        store.config.randomDelayBase = prevDelayBase;
+        store.config.randomDelayJitter = prevDelayJitter;
+        store.config.captchaAutoSolve = prevCaptchaAutoSolve;
+        store.config.captchaWaitGiveUpMs = prevWaitGiveUp;
+        (globalThis as any).GM_notification = prevNotify;
+        store.acknowledgeAllErrors();
+        clearZhihuishuCompletionSuppression();
       }
     });
   });

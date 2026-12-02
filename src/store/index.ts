@@ -38,6 +38,8 @@ const DEFAULT_CONFIG: AppConfig = {
     fill: true,
     essay: true
   },
+  captchaAutoSolve: false,
+  captchaWaitGiveUpMs: 10 * 60 * 1000,
   panelMinimized: false,
   panelPosition: {
     x: typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth - 340 : 1000,

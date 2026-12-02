@@ -30,6 +30,14 @@ export interface AppConfig {
   cachedModelList?: string[];
   cachedModelItems?: RemoteModelItem[];
   enabledQuestionTypes?: EnabledQuestionTypes;
+  /**
+   * 是否允许脚本参与点选类安全验证（默认 false）。
+   * 开启后遇到"请点击…"式验证图时会请求多模态模型定位目标并模拟点击，
+   * 最多尝试 2 次，失败即回落为暂停并提示人工处理。
+   */
+  captchaAutoSolve?: boolean;
+  /** 等待人工完成安全验证的最长时间（毫秒），超时自动停课并告警，默认 10 分钟 */
+  captchaWaitGiveUpMs?: number;
   panelMinimized: boolean;
   panelPosition: { x: number; y: number };
 }

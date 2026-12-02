@@ -15,6 +15,8 @@ import {
   getLastCompletedZhihuishuLessonKey,
   clearZhihuishuCompletionSuppression,
   isZhihuishuAutoStopped,
+  isZhihuishuCaptchaWaitTimedOut,
+  findVisibleZhihuishuCaptchaDialog,
   clearZhihuishuAutoStop
 } from '../adapters/zhihuishu-video';
 import { tryNavigateNextChapter } from './navigator';
@@ -349,6 +351,23 @@ export class ChapterScheduler {
       // 反复切集失败时已自动停机：不再重试，避免持续触发平台风控
       if (isZhihuishuAutoStopped()) {
         return;
+      }
+      // 安全验证等待超时后不再自动拉起播放任务，避免在验证页上反复 play()。
+      //
+      // 但不能变成"永久锁死"：用户把验证做完后必须能自动继续，否则会被迫
+      // "暂停→开始"手动重启。因此这里检查一次：
+      //   · 验证弹窗仍在 → 保持停机（原意）
+      //   · 弹窗已消失   → 视为用户已完成验证，清除超时锁并恢复刷课
+      if (isZhihuishuCaptchaWaitTimedOut()) {
+        if (findVisibleZhihuishuCaptchaDialog(document)) {
+          if (store.isCourseRunning) {
+            store.setCourseRunning(false);
+          }
+          return;
+        }
+        clearZhihuishuAutoStop();
+        store.setCourseRunning(true);
+        store.addLog('检测到安全验证已关闭，刷课已自动恢复', 'success');
       }
       clearStaleExamResumeIfSafe();
       if (Date.now() < getZhihuishuSwitchCooldownUntil(document)) {

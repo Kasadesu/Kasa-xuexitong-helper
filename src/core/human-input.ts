@@ -591,6 +591,93 @@ export const clickLikeHumanSync = (el: HTMLElement | null | undefined): boolean 
 };
 
 /**
+ * 在元素的**指定页面坐标**上完成一次拟真点击。
+ *
+ * 与 `clickLikeHuman` 的区别：落点不再取元素矩形内的随机比例位置，而是由调用方
+ * 给定绝对坐标（例如"点选验证码第 3 格"）。事件链、按压停留与坐标抖动保持一致，
+ * 保证仍然是一条完整的 pointer→mouse→click 链路，而不是裸 `el.click()`
+ * （后者 clientX/clientY 恒为 0，是最容易被识别的脚本特征）。
+ *
+ * 无法派发事件的非真实 DOM 环境（单测 mock）返回 false，由调用方自行决定是否降级，
+ * 本函数**不会**回退到 `el.click()`——坐标点选语义下裸 click 无法表达落点。
+ */
+export const clickAtPointLikeHuman = async (
+  el: HTMLElement | null | undefined,
+  point: { x: number; y: number },
+  options: HumanClickOptions = {}
+): Promise<boolean> => {
+  if (!el) return false;
+  if (!isRealBrowserDom(el) || !canDispatch(el)) {
+    lastClickMode = 'fallback-nodom';
+    lastFallbackReason = '坐标点击要求可派发事件的真实 DOM';
+    return false;
+  }
+  const signal = options.signal;
+  if (signal?.aborted) return false;
+
+  const [stepMin, stepMax] = options.stepDelayMs ?? [6, 30];
+  const [holdMin, holdMax] = options.holdDelayMs ?? [70, 160];
+
+  // 落点做 ±3px 抖动：真人不可能像素级精准，但也不足以跨格
+  const x = Math.round(point.x + randBetween(-3, 3));
+  const y = Math.round(point.y + randBetween(-3, 3));
+
+  const approach: Array<{ type: string; buttons: number }> = [
+    { type: 'pointerover', buttons: 0 },
+    { type: 'pointerenter', buttons: 0 },
+    { type: 'mouseover', buttons: 0 },
+    { type: 'mousemove', buttons: 0 },
+    { type: 'pointerdown', buttons: 1 },
+    { type: 'mousedown', buttons: 1 }
+  ];
+
+  let dispatched = 0;
+  for (const step of approach) {
+    if (signal?.aborted) return false;
+    if (dispatchMouse(el, step.type, buildInit(el, step.type, x, y, step.buttons))) dispatched++;
+    try {
+      await sleep(randBetween(stepMin, stepMax), signal);
+    } catch {
+      return false;
+    }
+  }
+  if (dispatched === 0) {
+    lastClickMode = 'fallback-nodom';
+    lastFallbackReason = `坐标事件链全部派发失败(${lastDispatchError || '未知'})`;
+    return false;
+  }
+
+  try {
+    await sleep(randBetween(holdMin, holdMax), signal);
+  } catch {
+    return false;
+  }
+
+  dispatchMouse(el, 'pointerup', buildInit(el, 'pointerup', x, y, 0));
+  dispatchMouse(el, 'mouseup', buildInit(el, 'mouseup', x, y, 0));
+
+  syntheticClickDepth++;
+  try {
+    dispatchMouse(el, 'click', buildInit(el, 'click', x, y, 0));
+  } finally {
+    syntheticClickDepth--;
+  }
+
+  lastClickMode = 'human';
+  scriptClickSample = {
+    ts: Date.now(),
+    isTrusted: false,
+    clientX: x,
+    clientY: y,
+    hadPointerChain: true,
+    pressDurationMs: Math.round(randBetween(holdMin, holdMax)),
+    pageHidden: isPageHidden((el as any)?.ownerDocument),
+    targetDesc: `${describeEl(el)}@(${Math.round(point.x)},${Math.round(point.y)})`
+  };
+  return true;
+};
+
+/**
  * 页面是否处于后台/不可见状态。
  * 在不可见页面上点击目录是脚本的铁证（真人看不见就点不了），
  * 所有有副作用的关键动作都应先等待可见。

@@ -453,6 +453,30 @@ export class FloatingCard extends HTMLElement {
           </div>
         </div>
 
+        <div class="setting-item">
+          <div class="setting-label">
+            <span>自动处理点选式安全验证（实验）</span>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-captcha-autosolve" ${cfg.captchaAutoSolve ? 'checked' : ''}>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            开启后遇到「请点击图中…」这类点选验证，会用当前多模态模型定位目标并模拟点击，最多尝试 2 次；
+            失败或遇到滑块/短信验证码时仍会暂停并提示人工。需要 Chrome 扩展版且模型支持图片输入。
+          </div>
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label">
+            <span>等待安全验证的兜底时长（分钟）</span>
+          </div>
+          <input type="number" min="1" max="120" step="1" class="setting-input" id="cfg-captcha-wait-mins" value="${Math.max(1, Math.round((cfg.captchaWaitGiveUpMs ?? 600000) / 60000))}">
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            超过该时长仍未通过验证时，自动停止刷课并告警，避免长时间停在验证页。
+          </div>
+        </div>
+
         <div style="margin-top: 16px; margin-bottom: 6px;">
           <button type="button" class="kasa-btn-save" id="btn-save-config">保存设置</button>
         </div>
@@ -582,6 +606,25 @@ export class FloatingCard extends HTMLElement {
       store.updateConfig({ autoSubmitWork: autoSubmitCheck.checked });
     });
 
+    const captchaAutoSolveCheck = tabContent.querySelector('#cfg-captcha-autosolve') as HTMLInputElement | null;
+    captchaAutoSolveCheck?.addEventListener('change', () => {
+      store.updateConfig({ captchaAutoSolve: captchaAutoSolveCheck.checked });
+      store.addLog(
+        captchaAutoSolveCheck.checked
+          ? '已开启点选式安全验证自动处理（失败仍会暂停并提示人工）'
+          : '已关闭点选式安全验证自动处理',
+        captchaAutoSolveCheck.checked ? 'warning' : 'info'
+      );
+    });
+
+    const captchaWaitMinsInput = tabContent.querySelector('#cfg-captcha-wait-mins') as HTMLInputElement | null;
+    captchaWaitMinsInput?.addEventListener('change', () => {
+      const mins = Number(captchaWaitMinsInput.value);
+      const safeMins = Number.isFinite(mins) ? Math.min(120, Math.max(1, Math.round(mins))) : 10;
+      captchaWaitMinsInput.value = String(safeMins);
+      store.updateConfig({ captchaWaitGiveUpMs: safeMins * 60 * 1000 });
+    });
+
     const providerSelect = tabContent.querySelector('#cfg-provider') as HTMLSelectElement | null;
     providerSelect?.addEventListener('change', () => {
       const provider = providerSelect.value as AppConfig['aiProvider'];
@@ -705,6 +748,13 @@ export class FloatingCard extends HTMLElement {
         essay: typeEssay ? typeEssay.checked : (store.config.enabledQuestionTypes?.essay !== false)
       };
 
+      const captchaAutoSolve =
+        captchaAutoSolveCheck ? captchaAutoSolveCheck.checked : Boolean(store.config.captchaAutoSolve);
+      const waitMinsRaw = Number(captchaWaitMinsInput?.value ?? '');
+      const captchaWaitGiveUpMs = Number.isFinite(waitMinsRaw) && waitMinsRaw > 0
+        ? Math.min(120, Math.max(1, Math.round(waitMinsRaw))) * 60 * 1000
+        : (store.config.captchaWaitGiveUpMs ?? 600000);
+
       store.updateConfig({
         autoNextChapter: nextChapter,
         autoSubmitWork: autoSubmit,
@@ -713,7 +763,9 @@ export class FloatingCard extends HTMLElement {
         aiBaseUrl: baseUrl,
         aiModel: model,
         reasoningEffort: reasoning,
-        enabledQuestionTypes
+        enabledQuestionTypes,
+        captchaAutoSolve,
+        captchaWaitGiveUpMs
       });
 
       store.addLog('AI 配置已成功保存！', 'success');
@@ -805,4 +857,27 @@ export class FloatingCard extends HTMLElement {
   }
 }
 
-customElements.define('kasa-helper-panel', FloatingCard);
+/**
+ * 注册自定义元素，必须防御三种真实情况：
+ *
+ *  1. `customElements` 为 null —— 脚本以 `@run-at document-start` 注入，
+ *     在极早期（或某些 iframe / about:blank 文档）里 `window.customElements`
+ *     尚未可用，直接 `customElements.define(...)` 会抛
+ *     `TypeError: Cannot read properties of null (reading 'define')`
+ *     并中断整个模块求值，连带后面的调度器都起不来。
+ *  2. 重复注册 —— 油猴与扩展同时加载、或 SPA 导航后再次注入时，
+ *     同名元素二次 define 会抛 `NotSupportedError`。
+ *  3. 类定义失败 —— 不能让 UI 注册失败拖垮自动化主流程。
+ */
+const registerPanelElement = (): void => {
+  try {
+    const registry: any = (globalThis as any)?.customElements;
+    if (!registry || typeof registry.define !== 'function') return;
+    if (typeof registry.get === 'function' && registry.get('kasa-helper-panel')) return;
+    registry.define('kasa-helper-panel', FloatingCard);
+  } catch {
+    // 已注册 / 环境不支持 / 其它异常：面板不可用，但自动化流程必须继续
+  }
+};
+
+registerPanelElement();

@@ -1027,6 +1027,72 @@ export const isElementOrAncestorHidden = (el: HTMLElement, doc: Document): boole
 };
 
 /**
+ * Checks whether an element is hidden, using stricter criteria than
+ * `isElementOrAncestorHidden`.
+ *
+ * 背景：风控验证弹窗（极验 / 易盾 / 阿里系滑块）关闭时并不总是移除节点或置
+ * `display:none`，常见做法是把容器留壳子再改成：
+ *   - `opacity: 0`（淡出后节点仍在）
+ *   - `pointer-events: none` + 零尺寸
+ *   - `aria-hidden="true"` + 脱离文档流（`getClientRects()` 为空）
+ *   - `content-visibility: hidden`
+ * 用宽松版判定会把这些"已关闭"的壳子当成仍在显示，从而让脚本永久卡在
+ * "等待安全验证"；反过来，判定不严又会在验证未真正结束时抢播。因此这里
+ * 提供一份独立、只给风控验证链路使用的严格判定。
+ *
+ * 注意：不要把这个函数用于普通题目元素——它对没有布局盒子的元素判定更严，
+ * 会把部分内联空节点也当成隐藏。
+ */
+export const isElementOrAncestorHiddenStrict = (el: HTMLElement, doc: Document): boolean => {
+  if (isElementOrAncestorHidden(el, doc)) return true;
+
+  const win = doc?.defaultView;
+  const selfHiddenByBox = (node: HTMLElement): boolean => {
+    // 脚本/样式/模板天然没有布局盒子，不能据此判隐藏
+    const tag = (node.tagName || '').toUpperCase();
+    if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'LINK' || tag === 'TEMPLATE' || tag === 'META') {
+      return false;
+    }
+    if (typeof (node as any).getClientRects === 'function') {
+      try {
+        const rects = (node as any).getClientRects();
+        if (rects && typeof rects.length === 'number' && rects.length === 0) return true;
+      } catch {}
+    }
+    return false;
+  };
+
+  let cur: HTMLElement | null = el;
+  let depth = 0;
+  while (cur && depth < 20) {
+    if ((cur as any).ariaHidden === 'true') return true;
+    if (typeof cur.getAttribute === 'function') {
+      try {
+        if ((cur.getAttribute('aria-hidden') || '') === 'true') return true;
+      } catch {}
+    }
+    if (selfHiddenByBox(cur)) return true;
+
+    if (win && typeof win.getComputedStyle === 'function') {
+      try {
+        const cs = win.getComputedStyle(cur);
+        if (cs) {
+          if (cs.visibility === 'hidden' || cs.visibility === 'collapse') return true;
+          const opacity = parseFloat(String(cs.opacity ?? ''));
+          if (Number.isFinite(opacity) && opacity <= 0.05) return true;
+          const contentVisibility = String((cs as any).contentVisibility ?? '');
+          if (contentVisibility === 'hidden') return true;
+        }
+      } catch {}
+    }
+
+    cur = cur.parentElement ?? null;
+    depth++;
+  }
+  return false;
+};
+
+/**
  * Computes a stable exam scope identifier from pathname + non-volatile query parameters
  */
 export const getExamScope = (): string => {
