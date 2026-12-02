@@ -3763,18 +3763,16 @@ input:checked + .toggle-slider:before {
 		await waitCheck(options.checkDelayMs ?? 120);
 		if (check()) return modeAfterHuman === "human" ? "human" : "human-then-native";
 		if (options.allowNativeFallback === false) return modeAfterHuman === "human" ? "human" : "none";
-		if (!isRealBrowserDom(el)) return modeAfterHuman === "human" ? "human" : "none";
-		lastClickMode = "fallback-verify";
-		try {
-			el.click?.();
-		} catch {}
-		await waitCheck(options.checkDelayMs ?? 120);
-		if (check()) return "human-then-native";
-		try {
-			el.click?.();
-		} catch {}
-		await waitCheck(options.checkDelayMs ?? 120);
-		return check() ? "native" : "native";
+		const maxAttempts = Math.max(1, options.maxNativeAttempts ?? 2);
+		for (let attempt = 0; attempt < maxAttempts; attempt++) {
+			lastClickMode = "fallback-verify";
+			try {
+				el.click?.();
+			} catch {}
+			await waitCheck(options.checkDelayMs ?? 120);
+			if (check()) return attempt === 0 ? "human-then-native" : "native";
+		}
+		return "native";
 	};
 	var clickLikeHumanSync = (el) => {
 		if (!el) return false;
@@ -29001,8 +28999,9 @@ input:checked + .toggle-slider:before {
 	};
 	var solveZhihuishuPopupTest = async (doc, signal, isCurrent, timing) => {
 		if (!findVisiblePopupTestDialog(doc)) return false;
-		const reactionDelay = timing?.reactionDelayMs ?? 1500 + Math.random() * 2500;
-		store.addLog("检测到智慧树随堂弹题，正在模拟阅读题目...", "info");
+		const fastMode = isRealBrowserDom();
+		const reactionDelay = fastMode ? 0 : timing?.reactionDelayMs ?? 1500 + Math.random() * 2500;
+		store.addLog(fastMode ? "检测到智慧树随堂弹题，快速模式下直接作答..." : "检测到智慧树随堂弹题，正在模拟阅读题目...", "info");
 		if (reactionDelay > 0) try {
 			await sleep(reactionDelay, signal);
 		} catch {
@@ -29013,7 +29012,7 @@ input:checked + .toggle-slider:before {
 		if (!activeDialog) return false;
 		const tabItems = Array.from(activeDialog.querySelectorAll(".topic-num-item")).filter((tab) => !isElementOrAncestorHidden(tab, doc));
 		const totalTabs = tabItems.length > 0 ? Math.min(tabItems.length, 10) : 1;
-		const clickIntervalMs = timing ? 20 : 250;
+		const clickIntervalMs = fastMode ? 10 : timing ? 20 : 250;
 		for (let qIdx = 0; qIdx < totalTabs; qIdx++) {
 			if (!isCurrent() || signal.aborted) return false;
 			if (tabItems.length > 0) {
@@ -29045,8 +29044,9 @@ input:checked + .toggle-slider:before {
 					options: parsedOptions.map((o) => o.rawText),
 					status: "searching"
 				};
+				const shouldSolve = !fastMode && store.config.aiApiKey.trim();
 				let answers = [];
-				if (store.config.aiApiKey.trim()) {
+				if (shouldSolve) {
 					try {
 						answers = await queryAiAnswer(questionObj, "智慧树视频随堂弹题", signal);
 					} catch {
@@ -29054,7 +29054,7 @@ input:checked + .toggle-slider:before {
 					}
 					if (!isCurrent() || signal.aborted) return false;
 				}
-				if (!answers || answers.length === 0) answers = matchFallbackAnswer(cleanTitle || rawTitle, parsedOptions.map((o) => o.rawText), qIdx + 1);
+				if ((!answers || answers.length === 0) && !fastMode) answers = matchFallbackAnswer(cleanTitle || rawTitle, parsedOptions.map((o) => o.rawText), qIdx + 1);
 				let matchedOptions = selectBestOptions(parsedOptions, answers, qType);
 				if (matchedOptions.length === 0) matchedOptions = [parsedOptions[0]];
 				for (const optItem of matchedOptions) {
@@ -29067,7 +29067,8 @@ input:checked + .toggle-slider:before {
 								signal,
 								scrollIntoView: false,
 								verify: () => isPopupOptionSelected(optItem.el),
-								checkDelayMs: 120
+								checkDelayMs: 120,
+								maxNativeAttempts: 1
 							});
 							try {
 								await sleep(50, signal);
@@ -29080,7 +29081,8 @@ input:checked + .toggle-slider:before {
 									signal,
 									scrollIntoView: false,
 									verify: () => isPopupOptionSelected(optItem.el),
-									checkDelayMs: 120
+									checkDelayMs: 120,
+									maxNativeAttempts: 1
 								});
 								try {
 									await sleep(50, signal);
@@ -29094,7 +29096,8 @@ input:checked + .toggle-slider:before {
 								signal,
 								scrollIntoView: false,
 								verify: () => isPopupOptionSelected(optItem.el),
-								checkDelayMs: 120
+								checkDelayMs: 120,
+								maxNativeAttempts: 1
 							});
 							await Promise.resolve();
 							if (!isPopupOptionSelected(optItem.el) && optItem.clickableEl !== optItem.el) {
@@ -29102,7 +29105,8 @@ input:checked + .toggle-slider:before {
 									signal,
 									scrollIntoView: false,
 									verify: () => isPopupOptionSelected(optItem.el),
-									checkDelayMs: 120
+									checkDelayMs: 120,
+									maxNativeAttempts: 1
 								});
 								await Promise.resolve();
 							}
@@ -29117,7 +29121,7 @@ input:checked + .toggle-slider:before {
 				store.addLog(`智慧树弹题第 ${qIdx + 1} 题已作答: [${matchedOptions.map((o) => o.letter).join(", ")}]`, "success");
 			}
 		}
-		const closeDelay = timing?.closeDelayMs ?? 800 + Math.random() * 700;
+		const closeDelay = fastMode ? 0 : timing?.closeDelayMs ?? 800 + Math.random() * 700;
 		if (closeDelay > 0) try {
 			await sleep(closeDelay, signal);
 		} catch {
@@ -29125,7 +29129,7 @@ input:checked + .toggle-slider:before {
 		}
 		if (!isCurrent() || signal.aborted) return false;
 		const primaryBtn = findPopupCloseButton(findVisiblePopupTestDialog(doc) || activeDialog, doc, { postSubmit: false });
-		const verifyCloseDelay = timing?.verifyCloseDelayMs ?? 350;
+		const verifyCloseDelay = fastMode ? 60 : timing?.verifyCloseDelayMs ?? 350;
 		if (primaryBtn) {
 			recordZhihuishuFlightEvent("点击随堂弹题主按钮", describeClickTarget(primaryBtn), doc);
 			const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || "").replace(/\s+/g, "");

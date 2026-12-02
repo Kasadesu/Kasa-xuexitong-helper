@@ -488,6 +488,11 @@ export const clickWithVerify = async (
     checkDelayMs?: number;
     /** 是否允许原生 click 兜底，默认 true */
     allowNativeFallback?: boolean;
+    /**
+     * 原生兜底的最多尝试次数，默认 2。
+     * 对单选/多选这类"重复点击会反选"的元素应设为 1。
+     */
+    maxNativeAttempts?: number;
   }
 ): Promise<'human' | 'human-then-native' | 'native' | 'none'> => {
   if (!el) return 'none';
@@ -525,30 +530,19 @@ export const clickWithVerify = async (
     return modeAfterHuman === 'human' ? 'human' : 'none';
   }
 
-  // 单测的 mock 元素点击次数属于断言契约（如"选项只允许点击 1 次"），
-  // 因此额外的原生兜底只在真实浏览器环境启用。
-  if (!isRealBrowserDom(el)) {
-    return modeAfterHuman === 'human' ? 'human' : 'none';
+  // 2) 原生 click 兜底（次数受限，避免单选/多选被重复点击反选）
+  const maxAttempts = Math.max(1, options.maxNativeAttempts ?? 2);
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    lastClickMode = 'fallback-verify';
+    try {
+      (el as any).click?.();
+    } catch {
+      // ignore
+    }
+    await waitCheck(options.checkDelayMs ?? 120);
+    if (check()) return attempt === 0 ? 'human-then-native' : 'native';
   }
-
-  // 2) 原生 click 兜底
-  lastClickMode = 'fallback-verify';
-  try {
-    (el as any).click?.();
-  } catch {
-    // ignore
-  }
-  await waitCheck(options.checkDelayMs ?? 120);
-  if (check()) return 'human-then-native';
-
-  // 3) 仍未生效：再试一次原生（部分组件需要连续两次事件才响应）
-  try {
-    (el as any).click?.();
-  } catch {
-    // ignore
-  }
-  await waitCheck(options.checkDelayMs ?? 120);
-  return check() ? 'native' : 'native';
+  return 'native';
 };
 
 /**
