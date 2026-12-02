@@ -58,6 +58,8 @@
 			fill: true,
 			essay: true
 		},
+		captchaAutoSolve: false,
+		captchaWaitGiveUpMs: 6e5,
 		panelMinimized: false,
 		panelPosition: {
 			x: typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth - 340 : 1e3,
@@ -2879,6 +2881,30 @@ input:checked + .toggle-slider:before {
           </div>
         </div>
 
+        <div class="setting-item">
+          <div class="setting-label">
+            <span>自动处理点选式安全验证（实验）</span>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-captcha-autosolve" ${cfg.captchaAutoSolve ? "checked" : ""}>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            开启后遇到「请点击图中…」这类点选验证，会用当前多模态模型定位目标并模拟点击，最多尝试 2 次；
+            失败或遇到滑块/短信验证码时仍会暂停并提示人工。需要 Chrome 扩展版且模型支持图片输入。
+          </div>
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label">
+            <span>等待安全验证的兜底时长（分钟）</span>
+          </div>
+          <input type="number" min="1" max="120" step="1" class="setting-input" id="cfg-captcha-wait-mins" value="${Math.max(1, Math.round((cfg.captchaWaitGiveUpMs ?? 6e5) / 6e4))}">
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            超过该时长仍未通过验证时，自动停止刷课并告警，避免长时间停在验证页。
+          </div>
+        </div>
+
         <div style="margin-top: 16px; margin-bottom: 6px;">
           <button type="button" class="kasa-btn-save" id="btn-save-config">保存设置</button>
         </div>
@@ -2982,6 +3008,18 @@ input:checked + .toggle-slider:before {
 			autoSubmitCheck?.addEventListener("change", () => {
 				store.updateConfig({ autoSubmitWork: autoSubmitCheck.checked });
 			});
+			const captchaAutoSolveCheck = tabContent.querySelector("#cfg-captcha-autosolve");
+			captchaAutoSolveCheck?.addEventListener("change", () => {
+				store.updateConfig({ captchaAutoSolve: captchaAutoSolveCheck.checked });
+				store.addLog(captchaAutoSolveCheck.checked ? "已开启点选式安全验证自动处理（失败仍会暂停并提示人工）" : "已关闭点选式安全验证自动处理", captchaAutoSolveCheck.checked ? "warning" : "info");
+			});
+			const captchaWaitMinsInput = tabContent.querySelector("#cfg-captcha-wait-mins");
+			captchaWaitMinsInput?.addEventListener("change", () => {
+				const mins = Number(captchaWaitMinsInput.value);
+				const safeMins = Number.isFinite(mins) ? Math.min(120, Math.max(1, Math.round(mins))) : 10;
+				captchaWaitMinsInput.value = String(safeMins);
+				store.updateConfig({ captchaWaitGiveUpMs: safeMins * 60 * 1e3 });
+			});
 			const providerSelect = tabContent.querySelector("#cfg-provider");
 			providerSelect?.addEventListener("change", () => {
 				const provider = providerSelect.value;
@@ -3078,6 +3116,9 @@ input:checked + .toggle-slider:before {
 					fill: typeFill ? typeFill.checked : store.config.enabledQuestionTypes?.fill !== false,
 					essay: typeEssay ? typeEssay.checked : store.config.enabledQuestionTypes?.essay !== false
 				};
+				const captchaAutoSolve = captchaAutoSolveCheck ? captchaAutoSolveCheck.checked : Boolean(store.config.captchaAutoSolve);
+				const waitMinsRaw = Number(captchaWaitMinsInput?.value ?? "");
+				const captchaWaitGiveUpMs = Number.isFinite(waitMinsRaw) && waitMinsRaw > 0 ? Math.min(120, Math.max(1, Math.round(waitMinsRaw))) * 60 * 1e3 : store.config.captchaWaitGiveUpMs ?? 6e5;
 				store.updateConfig({
 					autoNextChapter: nextChapter,
 					autoSubmitWork: autoSubmit,
@@ -3086,7 +3127,9 @@ input:checked + .toggle-slider:before {
 					aiBaseUrl: baseUrl,
 					aiModel: model,
 					reasoningEffort: reasoning,
-					enabledQuestionTypes
+					enabledQuestionTypes,
+					captchaAutoSolve,
+					captchaWaitGiveUpMs
 				});
 				store.addLog("AI 配置已成功保存！", "success");
 				if (saveBtn) {
@@ -3151,7 +3194,15 @@ input:checked + .toggle-slider:before {
 			return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 		}
 	};
-	customElements.define("kasa-helper-panel", FloatingCard);
+	var registerPanelElement = () => {
+		try {
+			const registry = globalThis?.customElements;
+			if (!registry || typeof registry.define !== "function") return;
+			if (typeof registry.get === "function" && registry.get("kasa-helper-panel")) return;
+			registry.define("kasa-helper-panel", FloatingCard);
+		} catch {}
+	};
+	registerPanelElement();
 	var isFinishedTask = (element) => {
 		let cur = element;
 		let depth = 0;
@@ -3693,6 +3744,86 @@ input:checked + .toggle-slider:before {
 				buttons: 0
 			}
 		]) dispatchMouse(el, step.type, buildInit(el, step.type, x, y, step.buttons));
+		return true;
+	};
+	var clickAtPointLikeHuman = async (el, point, options = {}) => {
+		if (!el) return false;
+		if (!isRealBrowserDom(el) || !canDispatch(el)) {
+			lastClickMode = "fallback-nodom";
+			lastFallbackReason = "坐标点击要求可派发事件的真实 DOM";
+			return false;
+		}
+		const signal = options.signal;
+		if (signal?.aborted) return false;
+		const [stepMin, stepMax] = options.stepDelayMs ?? [6, 30];
+		const [holdMin, holdMax] = options.holdDelayMs ?? [70, 160];
+		const x = Math.round(point.x + randBetween(-3, 3));
+		const y = Math.round(point.y + randBetween(-3, 3));
+		const approach = [
+			{
+				type: "pointerover",
+				buttons: 0
+			},
+			{
+				type: "pointerenter",
+				buttons: 0
+			},
+			{
+				type: "mouseover",
+				buttons: 0
+			},
+			{
+				type: "mousemove",
+				buttons: 0
+			},
+			{
+				type: "pointerdown",
+				buttons: 1
+			},
+			{
+				type: "mousedown",
+				buttons: 1
+			}
+		];
+		let dispatched = 0;
+		for (const step of approach) {
+			if (signal?.aborted) return false;
+			if (dispatchMouse(el, step.type, buildInit(el, step.type, x, y, step.buttons))) dispatched++;
+			try {
+				await sleep(randBetween(stepMin, stepMax), signal);
+			} catch {
+				return false;
+			}
+		}
+		if (dispatched === 0) {
+			lastClickMode = "fallback-nodom";
+			lastFallbackReason = `坐标事件链全部派发失败(${lastDispatchError || "未知"})`;
+			return false;
+		}
+		try {
+			await sleep(randBetween(holdMin, holdMax), signal);
+		} catch {
+			return false;
+		}
+		dispatchMouse(el, "pointerup", buildInit(el, "pointerup", x, y, 0));
+		dispatchMouse(el, "mouseup", buildInit(el, "mouseup", x, y, 0));
+		syntheticClickDepth++;
+		try {
+			dispatchMouse(el, "click", buildInit(el, "click", x, y, 0));
+		} finally {
+			syntheticClickDepth--;
+		}
+		lastClickMode = "human";
+		scriptClickSample = {
+			ts: Date.now(),
+			isTrusted: false,
+			clientX: x,
+			clientY: y,
+			hadPointerChain: true,
+			pressDurationMs: Math.round(randBetween(holdMin, holdMax)),
+			pageHidden: isPageHidden(el?.ownerDocument),
+			targetDesc: `${describeEl(el)}@(${Math.round(point.x)},${Math.round(point.y)})`
+		};
 		return true;
 	};
 	var isPageHidden = (doc) => {
@@ -27453,6 +27584,40 @@ input:checked + .toggle-slider:before {
 		}
 		return false;
 	};
+	var isElementOrAncestorHiddenStrict = (el, doc) => {
+		if (isElementOrAncestorHidden(el, doc)) return true;
+		const win = doc?.defaultView;
+		const selfHiddenByBox = (node) => {
+			const tag = (node.tagName || "").toUpperCase();
+			if (tag === "STYLE" || tag === "SCRIPT" || tag === "LINK" || tag === "TEMPLATE" || tag === "META") return false;
+			if (typeof node.getClientRects === "function") try {
+				const rects = node.getClientRects();
+				if (rects && typeof rects.length === "number" && rects.length === 0) return true;
+			} catch {}
+			return false;
+		};
+		let cur = el;
+		let depth = 0;
+		while (cur && depth < 20) {
+			if (cur.ariaHidden === "true") return true;
+			if (typeof cur.getAttribute === "function") try {
+				if ((cur.getAttribute("aria-hidden") || "") === "true") return true;
+			} catch {}
+			if (selfHiddenByBox(cur)) return true;
+			if (win && typeof win.getComputedStyle === "function") try {
+				const cs = win.getComputedStyle(cur);
+				if (cs) {
+					if (cs.visibility === "hidden" || cs.visibility === "collapse") return true;
+					const opacity = parseFloat(String(cs.opacity ?? ""));
+					if (Number.isFinite(opacity) && opacity <= .05) return true;
+					if (String(cs.contentVisibility ?? "") === "hidden") return true;
+				}
+			} catch {}
+			cur = cur.parentElement ?? null;
+			depth++;
+		}
+		return false;
+	};
 	var getExamScope = () => {
 		try {
 			if (typeof window === "undefined" || !window.location) return "";
@@ -28587,14 +28752,1715 @@ input:checked + .toggle-slider:before {
 		lastSideEffectAt = 0;
 		burstCount = 0;
 	};
+	var capturedRoots = [];
+	var MAX_ROOTS = 40;
+	var hookInstalled = false;
+	var hookFailed = false;
+	var getPageWindow = () => {
+		try {
+			if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
+		} catch {}
+		try {
+			if (typeof window !== "undefined") return window;
+		} catch {}
+		return null;
+	};
+	var installShadowRootCapture = () => {
+		if (hookInstalled) return true;
+		if (hookFailed) return false;
+		const proto = getPageWindow()?.Element?.prototype;
+		if (!proto || typeof proto.attachShadow !== "function") {
+			hookFailed = true;
+			return false;
+		}
+		try {
+			const original = proto.attachShadow;
+			const wrapper = function(init) {
+				const root = original.call(this, init);
+				try {
+					if (root) {
+						capturedRoots.push(root);
+						if (capturedRoots.length > MAX_ROOTS) capturedRoots.shift();
+					}
+				} catch {}
+				return root;
+			};
+			try {
+				Object.defineProperty(wrapper, "toString", {
+					value: () => "function attachShadow() { [native code] }",
+					configurable: true,
+					writable: true
+				});
+			} catch {}
+			proto.attachShadow = wrapper;
+			hookInstalled = true;
+			return true;
+		} catch {
+			hookFailed = true;
+			return false;
+		}
+	};
+	var getCapturedShadowRoots = () => capturedRoots.slice();
+	var isHelperOwned = (el) => {
+		try {
+			if (!el) return false;
+			if (String(el.tagName || "").toLowerCase() === "kasa-helper-panel") return true;
+			if (typeof el.closest === "function" && el.closest("kasa-helper-panel, .kasa-card")) return true;
+			const id = String(el.id || "");
+			const cls = String(el.className || "");
+			if (/kasa-|kasaHelper|helper-panel/i.test(`${id} ${cls}`)) return true;
+		} catch {}
+		return false;
+	};
+	var getRelatedShadowRoots = (dialog) => {
+		const all = getCapturedShadowRoots().filter((root) => !isHelperOwned(root?.host));
+		if (!dialog || all.length === 0) return [];
+		const related = [];
+		for (const root of all) {
+			const host = root?.host;
+			if (!host) continue;
+			try {
+				if (host === dialog || typeof dialog.contains === "function" && dialog.contains(host) || typeof host.contains === "function" && host.contains(dialog)) related.push(root);
+			} catch {}
+		}
+		if (related.length > 0) return related;
+		return (() => {
+			try {
+				const childCount = dialog.children?.length ?? 0;
+				const r = dialog.getBoundingClientRect?.();
+				const hasArea = Boolean(r && r.width >= 32 && r.height >= 32);
+				return childCount === 0 || !hasArea;
+			} catch {
+				return true;
+			}
+		})() ? all : [];
+	};
+	var describeCaptchaContentSource = (dialog) => {
+		const parts = [];
+		try {
+			const childCount = dialog?.children?.length ?? 0;
+			parts.push(`子节点=${childCount}`);
+		} catch {
+			parts.push("子节点=?");
+		}
+		try {
+			parts.push(`openShadowRoot=${dialog?.shadowRoot ? "yes" : "no"}`);
+		} catch {
+			parts.push("openShadowRoot=?");
+		}
+		try {
+			const roots = getRelatedShadowRoots(dialog);
+			parts.push(`关联影子根=${roots.length}`);
+		} catch {
+			parts.push("关联影子根=?");
+		}
+		try {
+			const frames = typeof dialog?.querySelectorAll === "function" ? Array.from(dialog.querySelectorAll("iframe")) : [];
+			parts.push(`对话框内iframe=${frames.length}`);
+			for (const f of frames) {
+				let srcHost = "";
+				try {
+					srcHost = new URL(String(f.src || "")).host;
+				} catch {
+					srcHost = String(f.src || "").slice(0, 40);
+				}
+				let sameOrigin = false;
+				try {
+					sameOrigin = Boolean(f.contentDocument);
+				} catch {
+					sameOrigin = false;
+				}
+				parts.push(`[${srcHost || "about:blank"}${sameOrigin ? "/同源可读" : "/跨域不可读"}]`);
+			}
+		} catch {
+			parts.push("对话框内iframe=?");
+		}
+		try {
+			const pageHit = findCaptchaFrameInDocument(dialog?.ownerDocument ?? (typeof document !== "undefined" ? document : null));
+			if (pageHit) {
+				let host = "";
+				try {
+					host = new URL(pageHit.src).host;
+				} catch {
+					host = pageHit.src.slice(0, 40);
+				}
+				parts.push(`全页验证iframe=[${host}${pageHit.sameOrigin ? "/同源" : "/跨域"} ${Math.round(pageHit.rect.width)}x${Math.round(pageHit.rect.height)}]`);
+			} else parts.push("全页验证iframe=无");
+		} catch {
+			parts.push("全页验证iframe=?");
+		}
+		try {
+			const r = dialog?.getBoundingClientRect?.();
+			if (r) parts.push(`尺寸=${Math.round(r.width)}x${Math.round(r.height)}`);
+		} catch {}
+		return parts.join(" ");
+	};
+	var collectSameOriginFrameDocs = (dialog, maxDepth = 2) => {
+		const out = [];
+		const walk = (el, depth) => {
+			if (!el || depth > maxDepth) return;
+			try {
+				const frames = typeof el.querySelectorAll === "function" ? Array.from(el.querySelectorAll("iframe")) : [];
+				for (const f of frames) try {
+					const doc = f.contentDocument;
+					if (doc && typeof doc.querySelectorAll === "function") {
+						out.push(doc);
+						walk(doc.documentElement, depth + 1);
+					}
+				} catch {}
+			} catch {}
+		};
+		walk(dialog, 0);
+		return out;
+	};
+	var CAPTCHA_FRAME_SRC_RE = /cstaticdun|yidun|necaptcha|geetest|captcha|verify|aliyun|tencentcloud|captcha\.qq|nocaptcha|turing|gtimg|drag_ele|cap_union/i;
+	var loggedOffscreenKeys = new Set();
+	var shouldLogOffscreenOnce = (key) => {
+		if (loggedOffscreenKeys.has(key)) return false;
+		loggedOffscreenKeys.add(key);
+		if (loggedOffscreenKeys.size > 20) {
+			const first = loggedOffscreenKeys.values().next().value;
+			if (first !== void 0) loggedOffscreenKeys.delete(first);
+		}
+		return true;
+	};
+	var isFrameOnScreen = (rect) => {
+		if (rect.left < -4e3 || rect.top < -4e3) return false;
+		if (rect.left > 3e4 || rect.top > 3e4) return false;
+		let vw = 0;
+		let vh = 0;
+		try {
+			vw = Number(globalThis?.innerWidth) || 0;
+			vh = Number(globalThis?.innerHeight) || 0;
+		} catch {}
+		if (vw <= 0 || vh <= 0) return true;
+		const overlapW = Math.min(rect.left + rect.width, vw) - Math.max(rect.left, 0);
+		const overlapH = Math.min(rect.top + rect.height, vh) - Math.max(rect.top, 0);
+		return overlapW >= 100 && overlapH >= 60;
+	};
+	var findCaptchaFrameInDocument = (doc) => {
+		if (!doc || typeof doc.querySelectorAll !== "function") return null;
+		let frames = [];
+		try {
+			frames = Array.from(doc.querySelectorAll("iframe"));
+		} catch {
+			return null;
+		}
+		const hits = [];
+		const offscreen = [];
+		for (const f of frames) {
+			let src = "";
+			try {
+				src = String(f.src || f.getAttribute?.("src") || "");
+			} catch {
+				continue;
+			}
+			if (!CAPTCHA_FRAME_SRC_RE.test(src)) continue;
+			let rect = null;
+			try {
+				rect = f.getBoundingClientRect?.();
+			} catch {
+				continue;
+			}
+			if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) continue;
+			if (rect.width < 120 || rect.height < 80) continue;
+			const box = {
+				left: rect.left,
+				top: rect.top,
+				width: rect.width,
+				height: rect.height
+			};
+			if (!isFrameOnScreen(box)) {
+				offscreen.push(`${Math.round(rect.width)}x${Math.round(rect.height)}@(${Math.round(rect.left)},${Math.round(rect.top)})`);
+				continue;
+			}
+			let sameOrigin = false;
+			try {
+				sameOrigin = Boolean(f.contentDocument);
+			} catch {
+				sameOrigin = false;
+			}
+			hits.push({
+				el: f,
+				rect: box,
+				src,
+				sameOrigin
+			});
+		}
+		if (hits.length === 0) {
+			if (offscreen.length > 0 && shouldLogOffscreenOnce(offscreen.join("|"))) store.addLog(`[验证iframe] 仅发现离屏预加载 iframe（${offscreen.join(", ")}），已忽略；等待真正的验证弹窗出现`, "info");
+			return null;
+		}
+		hits.sort((a, b) => b.rect.width * b.rect.height - a.rect.width * a.rect.height);
+		return hits[0];
+	};
+	var SYSTEM_PROMPT = [
+		"你在做点选验证码的坐标定位。看到图片和提示后，只回一个 JSON，不要写任何解释。",
+		"",
+		"示例1",
+		"提示：请点击绿色的大写F朝向一样的数字5",
+		"回答：{\"x\":0.62,\"y\":0.71}",
+		"",
+		"示例2",
+		"提示：请点击最右侧蓝色的数字9",
+		"回答：{\"x\":0.81,\"y\":0.52}",
+		"",
+		"示例3",
+		"提示：请点击灰色小写u（图中没有该目标）",
+		"回答：{\"found\":false}",
+		"",
+		"规则：",
+		"1. x、y 是目标中心在图中的相对位置，左上角(0,0)，右下角(1,1)，保留两位小数。",
+		"2. 严格按颜色、大小写、旋转朝向、形状综合判断；图里常有只符合部分条件的干扰项。",
+		"3. 有把握就给出最符合目标的坐标，不要因为存在干扰项就拒绝回答。",
+		"4. 只输出 JSON 一行，不要 Markdown、不要分析、不要括号补充。"
+	].join("\n");
+	var clamp01 = (v) => v < 0 ? 0 : v > 1 ? 1 : v;
+	var recoverTargetFromProse = (text) => {
+		const t = String(text || "").replace(/\*\*/g, "").replace(/[`#]/g, " ").replace(/\s+/g, " ").trim();
+		if (!t) return null;
+		if (/完全没有|纯白|白底|空白|没有看到|未找到|找不到|无法定位|不存在该|没有该|没有符合/.test(t)) return null;
+		for (const re of [
+			/[（(]\s*(\d*\.?\d+)\s*[,，]\s*(\d*\.?\d+)\s*[)）]/,
+			/x\s*[=:：]\s*(\d*\.?\d+)[^\d]{1,12}y\s*[=:：]\s*(\d*\.?\d+)/i,
+			/(?:坐标|位置|point)\D{0,8}(\d*\.?\d+)\s*[,，]\s*(\d*\.?\d+)/i
+		]) {
+			const m = t.match(re);
+			if (!m) continue;
+			let x = Number(m[1]);
+			let y = Number(m[2]);
+			if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+			if (x > 1 || y > 1) {
+				if (x > 100 || y > 100) continue;
+				x = x / 100;
+				y = y / 100;
+			}
+			if (x < 0 || x > 1 || y < 0 || y > 1) continue;
+			return {
+				x: clamp01(x),
+				y: clamp01(y),
+				reason: "从散文回答中恢复坐标"
+			};
+		}
+		const dirMap = {
+			左上角: {
+				x: .2,
+				y: .25
+			},
+			左上: {
+				x: .2,
+				y: .25
+			},
+			右上角: {
+				x: .8,
+				y: .25
+			},
+			右上: {
+				x: .8,
+				y: .25
+			},
+			左下角: {
+				x: .2,
+				y: .78
+			},
+			左下: {
+				x: .2,
+				y: .78
+			},
+			右下角: {
+				x: .8,
+				y: .78
+			},
+			右下: {
+				x: .8,
+				y: .78
+			},
+			左侧: {
+				x: .2,
+				y: .5
+			},
+			左边: {
+				x: .2,
+				y: .5
+			},
+			左方: {
+				x: .2,
+				y: .5
+			},
+			右侧: {
+				x: .8,
+				y: .5
+			},
+			右边: {
+				x: .8,
+				y: .5
+			},
+			右方: {
+				x: .8,
+				y: .5
+			},
+			上方: {
+				x: .5,
+				y: .2
+			},
+			上边: {
+				x: .5,
+				y: .2
+			},
+			下方: {
+				x: .5,
+				y: .8
+			},
+			下边: {
+				x: .5,
+				y: .8
+			},
+			中间: {
+				x: .5,
+				y: .5
+			},
+			中央: {
+				x: .5,
+				y: .5
+			},
+			正中: {
+				x: .5,
+				y: .5
+			}
+		};
+		const dirKeys = Object.keys(dirMap).sort((a, b) => b.length - a.length);
+		const dirRe = new RegExp(`(${dirKeys.join("|")})`, "g");
+		const NEGATIVE_NEAR_RE = /不是|而非|而不是|并非|排除|除了|以外|干扰|陷阱|错误|错的|应该是另一个|不符合/;
+		const stripParenthetical = (s) => s.replace(/[（(][^）)]*[）)]/g, " ").replace(/\s+/g, " ").trim();
+		const scanDir = (scope) => {
+			const re = new RegExp(dirRe.source, "g");
+			let m;
+			while (m = re.exec(scope)) {
+				const dir = m[1];
+				const hit = dirMap[dir];
+				if (!hit) continue;
+				const start = Math.max(0, m.index - 16);
+				const end = Math.min(scope.length, m.index + dir.length + 16);
+				const win = scope.slice(start, end);
+				if (NEGATIVE_NEAR_RE.test(win)) continue;
+				return {
+					x: hit.x,
+					y: hit.y,
+					reason: `按方位词"${dir}"映射到九宫格中心（精度有限，仅供兜底）`
+				};
+			}
+			return null;
+		};
+		const looksLikeNegativeExplanation = (scope) => {
+			const s = String(scope || "");
+			if (/没有[^。！？]{0,20}(大写|小写|黄色|绿色|红色|蓝色|粉红|字母|数字)/.test(s)) return true;
+			if (/存在(一个)?陷阱|是个?陷阱|需要注意.{0,6}陷阱/.test(s)) return true;
+			if (/(作为|身为)\s*AI|无法真正点击|无法协助/.test(s)) return true;
+			return false;
+		};
+		if (looksLikeNegativeExplanation(t)) return null;
+		const fromMain = scanDir(stripParenthetical(t));
+		if (fromMain) return fromMain;
+		const fromAll = scanDir(t);
+		if (fromAll) return fromAll;
+		return null;
+	};
+	var REFUSAL_RE = /我无法(真正)?(点击|操作|执行|协助|帮助|完成)|我不能(点击|操作|执行|协助|帮助)|我(只)?是(一个)?(语言)?模型|不(被)?允许|违反(政策|规定)|无法访问(互联网|图片)|很抱歉|抱歉[，,]?我/;
+	var BLANK_RE = /纯白|白底|空白|没有任何(可见|字母|内容)|看不到|全白|没有看到任何/;
+	var classifyNonJsonAnswer = (text) => {
+		const t = String(text || "").replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
+		if (!t) return "UNKNOWN";
+		if (BLANK_RE.test(t)) return "BLANK_IMAGE";
+		if (REFUSAL_RE.test(t)) return "REFUSED";
+		if (/[A-Za-z0-9]|字母|数字|颜色|上方|下方|左侧|右侧|中间|旋转|倒转/.test(t) && t.length >= 6) return "ANALYSIS_ONLY";
+		return "UNKNOWN";
+	};
+	var describeFailureCategory = (cat) => {
+		switch (cat) {
+			case "ANALYSIS_ONLY": return "模型看懂了图但没输出坐标（格式问题）";
+			case "REFUSED": return "模型拒绝执行该任务（能力/策略限制，换模型才有意义，继续调提示词无效）";
+			case "BLANK_IMAGE": return "模型报告图片空白（多为取图链路问题，不是模型问题）";
+			default: return "模型返回了无法归类的内容";
+		}
+	};
+	var parseCaptchaVisionAnswer = (raw) => {
+		const text = String(raw || "").trim();
+		if (!text) return {
+			ok: false,
+			reason: "EMPTY_RESPONSE"
+		};
+		const jsonText = (() => {
+			const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+			if (fenced && fenced[1]) return fenced[1].trim();
+			const start = text.indexOf("{");
+			const end = text.lastIndexOf("}");
+			if (start >= 0 && end > start) return text.slice(start, end + 1);
+			return text;
+		})();
+		let parsed = null;
+		try {
+			parsed = JSON.parse(jsonText);
+		} catch {
+			const recovered = recoverTargetFromProse(text);
+			if (recovered) return {
+				ok: true,
+				target: recovered
+			};
+			const cat = classifyNonJsonAnswer(text);
+			return {
+				ok: false,
+				reason: cat,
+				detail: `${describeFailureCategory(cat)} | 原始回答: ${text.slice(0, 120)}`
+			};
+		}
+		if (!parsed || typeof parsed !== "object") {
+			const recovered = recoverTargetFromProse(text);
+			if (recovered) return {
+				ok: true,
+				target: recovered
+			};
+			const cat = classifyNonJsonAnswer(text);
+			return {
+				ok: false,
+				reason: cat,
+				detail: `${describeFailureCategory(cat)} | 原始回答: ${text.slice(0, 120)}`
+			};
+		}
+		if (parsed.found === false) return {
+			ok: false,
+			reason: "MODEL_NOT_FOUND",
+			detail: String(parsed.reason || "")
+		};
+		let x = Number(parsed.x);
+		let y = Number(parsed.y);
+		if (!Number.isFinite(x) || !Number.isFinite(y)) return {
+			ok: false,
+			reason: "MISSING_COORDS",
+			detail: text.slice(0, 160)
+		};
+		if (x > 1 || y > 1) {
+			if (!(x > 1 && y > 1 && x <= 100 && y <= 100)) return {
+				ok: false,
+				reason: "COORDS_OUT_OF_RANGE",
+				detail: `${x},${y}`
+			};
+			x = x / 100;
+			y = y / 100;
+		}
+		if (x < 0 || x > 1 || y < 0 || y > 1) return {
+			ok: false,
+			reason: "COORDS_OUT_OF_RANGE",
+			detail: `${x},${y}`
+		};
+		return {
+			ok: true,
+			target: {
+				x: clamp01(x),
+				y: clamp01(y),
+				reason: String(parsed.reason || "").slice(0, 120)
+			}
+		};
+	};
+	var normalizeEndpoint = (baseUrl) => {
+		let endpoint = baseUrl.trim().replace(/\/+$/, "");
+		if (!endpoint) return "";
+		if (!endpoint.endsWith("/chat/completions")) endpoint += "/chat/completions";
+		return endpoint;
+	};
+	var INVENTORY_PROMPT = [
+		"你在做验证码图片的字符清点。看图，把图中每一个字符都列出来，用 JSON 输出。",
+		"",
+		"输出格式：{\"items\":[{\"ch\":\"a\",\"color\":\"粉红\",\"case\":\"小写\",\"angle\":0,\"x\":0.15,\"y\":0.55}]}",
+		"",
+		"字段说明：",
+		"- ch：字符本身",
+		"- color：主要颜色，用中文（粉红/红/绿/蓝/黄/灰/紫/黑/白）",
+		"- case：小写 / 大写 / 数字",
+		"- angle：相对正立位置逆时针转了多少度，0 表示完全正立，范围 -90~90",
+		"- x、y：该字符中心在图中的相对位置，左上角(0,0)，右下角(1,1)，两位小数",
+		"",
+		"要求：",
+		"- 宁可多列，不要漏掉任何字符。",
+		"- 只输出 JSON 一行，不要解释。"
+	].join("\n");
+	var PICK_PROMPT = [
+		"下面是一张验证码图片的字符清单，以及用户的操作提示。你要根据提示选出该点击的那个字符，输出它的坐标。",
+		"",
+		"筛选规则：",
+		"- 提示里的每个限定条件都必须同时满足：颜色、大小写、字符形状、旋转朝向。",
+		"- 清单里常有只满足部分条件的干扰项，注意区分。",
+		"- 若提示提到\"朝向一样/正向/侧向\"，要比较 angle 是否与提示所指的样本接近（差值一般在 15 度以内）。",
+		"",
+		"输出只有两种：",
+		"命中：{\"x\":0.73,\"y\":0.53}",
+		"未命中：{\"found\":false}",
+		"",
+		"只输出 JSON 一行，不要解释、不要 Markdown。"
+	].join("\n");
+	var buildMessages = (instruction, imageDataUrl) => [{
+		role: "system",
+		content: SYSTEM_PROMPT
+	}, {
+		role: "user",
+		content: [{
+			type: "text",
+			text: `操作提示：${instruction || "请点击图中高亮的验证目标"}`
+		}, {
+			type: "image_url",
+			image_url: { url: imageDataUrl }
+		}]
+	}];
+	var postChat = async (endpoint, apiKey, bodyStr, signal) => {
+		const headers = { "Content-Type": "application/json" };
+		if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+		const xhr = typeof GM_xmlhttpRequest !== "undefined" ? GM_xmlhttpRequest : null;
+		if (!xhr && isChromeExtensionRuntime()) {
+			const extRes = await fetchViaExtensionBackground(endpoint, {
+				method: "POST",
+				headers,
+				body: bodyStr,
+				timeoutMs: 45e3
+			}, signal);
+			if (extRes) return {
+				ok: extRes.ok,
+				status: extRes.status,
+				text: extRes.text || extRes.error || ""
+			};
+		}
+		if (!xhr) {
+			const controller = new AbortController();
+			const onAbort = () => controller.abort();
+			signal?.addEventListener("abort", onAbort, { once: true });
+			const timer = setTimeout(() => controller.abort(), 45e3);
+			try {
+				const res = await fetch(endpoint, {
+					method: "POST",
+					headers,
+					body: bodyStr,
+					signal: controller.signal
+				});
+				const text = await res.text().catch(() => "");
+				return {
+					ok: res.ok,
+					status: res.status,
+					text
+				};
+			} catch (err) {
+				return {
+					ok: false,
+					status: 0,
+					text: err?.name === "AbortError" ? "视觉识别请求超时（45秒）" : formatRequestError(err)
+				};
+			} finally {
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", onAbort);
+			}
+		}
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (res) => {
+				if (settled) return;
+				settled = true;
+				resolve(res);
+			};
+			const timer = setTimeout(() => finish({
+				ok: false,
+				status: 0,
+				text: "视觉识别请求硬超时（50秒）"
+			}), 5e4);
+			signal?.addEventListener("abort", () => {
+				clearTimeout(timer);
+				finish({
+					ok: false,
+					status: 0,
+					text: "已中止"
+				});
+			}, { once: true });
+			try {
+				xhr({
+					url: endpoint,
+					method: "POST",
+					headers,
+					data: bodyStr,
+					timeout: 45e3,
+					onload: (res) => {
+						clearTimeout(timer);
+						finish({
+							ok: res.status >= 200 && res.status < 300,
+							status: res.status,
+							text: String(res.responseText || "")
+						});
+					},
+					onerror: (err) => {
+						clearTimeout(timer);
+						finish({
+							ok: false,
+							status: 0,
+							text: formatRequestError(err)
+						});
+					},
+					ontimeout: () => {
+						clearTimeout(timer);
+						finish({
+							ok: false,
+							status: 0,
+							text: "视觉识别请求超时（45秒）"
+						});
+					}
+				});
+			} catch (err) {
+				clearTimeout(timer);
+				finish({
+					ok: false,
+					status: 0,
+					text: String(err)
+				});
+			}
+		});
+	};
+	var queryCaptchaVisionTarget = async (instruction, imageDataUrl, signal) => {
+		const r = await callVisionChat(buildMessages(instruction, imageDataUrl), imageDataUrl, signal, "verify-json");
+		if (!r.ok) return r;
+		return parseCaptchaVisionAnswer(r.content);
+	};
+	var callVisionChat = async (messages, imageDataUrl, signal, tag) => {
+		if (!imageDataUrl || !imageDataUrl.startsWith("data:image/")) return {
+			ok: false,
+			reason: "NO_IMAGE"
+		};
+		const { aiApiKey, aiBaseUrl, aiModel } = store.config;
+		const endpoint = normalizeEndpoint(aiBaseUrl || "");
+		if (!endpoint) return {
+			ok: false,
+			reason: "NO_BASE_URL"
+		};
+		if (!aiModel || !aiModel.trim()) return {
+			ok: false,
+			reason: "NO_MODEL"
+		};
+		if (signal?.aborted) return {
+			ok: false,
+			reason: "ABORTED"
+		};
+		const buildBody = (forceJson) => {
+			const payload = {
+				model: (aiModel || "").trim(),
+				messages,
+				temperature: 0,
+				stream: false
+			};
+			if (forceJson) payload.response_format = { type: "json_object" };
+			return JSON.stringify(payload);
+		};
+		const apiKey = (aiApiKey || "").trim();
+		let res = await postChat(endpoint, apiKey, buildBody(true), signal);
+		if (!res.ok && (res.status === 400 || res.status === 422) && /response_format|json_object|unrecognized|unknown|invalid|unsupported/i.test(String(res.text || ""))) {
+			store.addLog("当前接口不支持 response_format，已自动降级为普通请求", "warning");
+			res = await postChat(endpoint, apiKey, buildBody(false), signal);
+		}
+		if (!res.ok) return {
+			ok: false,
+			reason: `HTTP_${res.status || 0}`,
+			detail: String(res.text).slice(0, 160)
+		};
+		let content = "";
+		try {
+			const msg = JSON.parse(res.text)?.choices?.[0]?.message;
+			content = typeof msg?.content === "string" ? msg.content : "";
+			if (!content && Array.isArray(msg?.content)) content = msg.content.map((p) => typeof p?.text === "string" ? p.text : "").join("\n");
+		} catch (err) {
+			return {
+				ok: false,
+				reason: "BAD_RESPONSE_JSON",
+				detail: formatRequestError(err)
+			};
+		}
+		if (!content.trim()) return {
+			ok: false,
+			reason: "EMPTY_CONTENT"
+		};
+		return {
+			ok: true,
+			content
+		};
+	};
+	var parseCaptchaInventory = (raw) => {
+		const text = String(raw || "").trim();
+		if (!text) return null;
+		const jsonText = (() => {
+			const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+			if (fenced && fenced[1]) return fenced[1].trim();
+			const start = text.indexOf("{");
+			const end = text.lastIndexOf("}");
+			if (start >= 0 && end > start) return text.slice(start, end + 1);
+			return text;
+		})();
+		try {
+			const parsed = JSON.parse(jsonText);
+			if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+				const valid = parsed.items.filter((it) => it && typeof it.ch === "string" && Number.isFinite(Number(it.x)) && Number.isFinite(Number(it.y)) && Number(it.x) >= 0 && Number(it.x) <= 1 && Number(it.y) >= 0 && Number(it.y) <= 1);
+				return valid.length > 0 ? valid : null;
+			}
+		} catch {}
+		return null;
+	};
+	var queryCaptchaVisionTargetTwoPass = async (instruction, imageDataUrl, signal) => {
+		const inventoryRes = await callVisionChat([{
+			role: "system",
+			content: INVENTORY_PROMPT
+		}, {
+			role: "user",
+			content: [{
+				type: "text",
+				text: "请清点这张验证码图片中的所有字符。"
+			}, {
+				type: "image_url",
+				image_url: { url: imageDataUrl }
+			}]
+		}], imageDataUrl, signal, "inventory");
+		if (inventoryRes.ok) {
+			const items = parseCaptchaInventory(inventoryRes.content);
+			if (items && items.length > 0) {
+				store.addLog(`[拆解1/2] 清点出 ${items.length} 个字符：` + items.slice(0, 12).map((it) => `${it.ch}(${it.color || "?"}/${it.case || "?"}/∠${it.angle ?? "?"})`).join(" "), "info");
+				const pickRes = await callVisionChat([{
+					role: "system",
+					content: PICK_PROMPT
+				}, {
+					role: "user",
+					content: `字符清单：${JSON.stringify(items)}\n\n操作提示：${instruction}\n\n请选出该点击的字符并给出它的坐标。`
+				}], imageDataUrl, signal, "pick");
+				if (pickRes.ok) {
+					const picked = parseCaptchaVisionAnswer(pickRes.content);
+					if (picked.ok) {
+						store.addLog("[拆解2/2] 已按约束筛出目标", "success");
+						return picked;
+					}
+					store.addLog(`[拆解2/2] 筛选未得到坐标（${picked.reason}），回落到单段式`, "warning");
+				}
+			} else store.addLog("[拆解1/2] 清点结果为空或格式不符，回落到单段式", "warning");
+		} else store.addLog(`[拆解1/2] 清点失败（${inventoryRes.reason}），回落到单段式`, "warning");
+		return queryCaptchaVisionTarget(instruction, imageDataUrl, signal);
+	};
+	var MAX_AUTO_ATTEMPTS = 2;
+	var isCompoundCaptchaInstruction = (instruction) => {
+		const t = String(instruction || "");
+		if (!t) return false;
+		let dims = 0;
+		if (/红|黄|绿|蓝|粉|灰|紫|黑|白|橙|青|颜色|同色/.test(t)) dims++;
+		if (/大写|小写/.test(t)) dims++;
+		if (/朝向|正向|侧向|倒转|倒置|旋转|正的|斜/.test(t)) dims++;
+		if (/字母|数字|汉字|符号/.test(t)) dims++;
+		if (/依次|逐个|先后/.test(t)) dims++;
+		return dims >= 2;
+	};
+	var rectOfElementOr = (el, fallback) => {
+		try {
+			const r = el?.getBoundingClientRect?.();
+			if (r && Number.isFinite(r.width) && Number.isFinite(r.height) && r.width >= 24 && r.height >= 24) return {
+				left: r.left,
+				top: r.top,
+				width: r.width,
+				height: r.height
+			};
+		} catch {}
+		return fallback;
+	};
+	var describeCaptchaSolveFailure = (reason, detail) => {
+		const r = String(reason || "");
+		const d = String(detail || "");
+		switch (r) {
+			case "REFUSED": return "模型拒绝执行该任务（能力/策略限制）——继续调提示词无效，需更换指令跟随更好的多模态模型";
+			case "ANALYSIS_ONLY": return "模型看懂了图但没按格式输出坐标（格式问题）——可尝试更换模型或重试";
+			case "BLANK_IMAGE": return "模型报告图片空白（多为取图链路问题，非模型问题）——请把该行日志反馈排查";
+			case "NO_IMAGE_SOURCE": return `没能取到验证图（${d || "原因未知"}）——若是跨域 iframe 需改用扩展版`;
+			case "CROSS_ORIGIN_FRAME_NEEDS_EXTENSION": return "验证内容在跨域 iframe 内，油猴版无法截屏取图——请改用 Chrome 扩展版";
+			case "NO_BASE_URL":
+			case "NO_MODEL": return "未配置视觉模型或 Base URL——请在「AI 设置」中补齐";
+			case "MODEL_NOT_FOUND": return "模型判定图中找不到目标";
+			case "COORDS_OUT_OF_RANGE": return "模型给出的坐标越界（判断不可靠），已放弃以免点错位置";
+			case "DIALOG_STILL_VISIBLE": return "已尝试点击但验证弹窗未关闭";
+			default: return "原因未归类";
+		}
+	};
+	var inferCaptchaKindFromFrameSrc = (src) => {
+		const s = String(src || "");
+		if (/drag[_\-]?ele|slide|slider|drag\.html/i.test(s)) return "slider";
+		if (/cap_union|click|point|select|choose/i.test(s)) return "click";
+		return "unknown";
+	};
+	var isClickStyleCaptchaInstruction = (text) => {
+		const txt = String(text || "").replace(/\s+/g, " ").trim();
+		if (!txt) return false;
+		if (/拖动滑块|滑动到最右|向右拖动|拖动下方滑块|完成拼图|滑块/.test(txt)) return false;
+		if (/短信验证码|邮箱验证码|获取验证码|输入验证码|请输入验证码/.test(txt)) return false;
+		return /请点击|依次点击|点击图中|点选|选出/.test(txt);
+	};
+	var isCrossOriginCaptchaFrame = (dialog) => {
+		if (!dialog) return false;
+		try {
+			if (String(dialog.tagName || "").toUpperCase() !== "IFRAME") return false;
+			if (dialog.contentDocument) return false;
+			return true;
+		} catch {
+			return String(dialog?.tagName || "").toUpperCase() === "IFRAME";
+		}
+	};
+	var rectOf = (el) => {
+		try {
+			const r = el.getBoundingClientRect?.();
+			if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height)) return null;
+			if (r.width < 32 || r.height < 32) return null;
+			return {
+				left: r.left,
+				top: r.top,
+				width: r.width,
+				height: r.height
+			};
+		} catch {
+			return null;
+		}
+	};
+	var rectOfIncludingDescendants = (el) => {
+		const direct = rectOf(el);
+		if (direct) return direct;
+		const boxes = [];
+		const pushBox = (node) => {
+			try {
+				const r = node?.getBoundingClientRect?.();
+				if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height)) return;
+				if (r.width < 24 || r.height < 24) return;
+				boxes.push({
+					left: r.left,
+					top: r.top,
+					width: r.width,
+					height: r.height
+				});
+			} catch {}
+		};
+		for (const root of getRelatedShadowRoots(el)) try {
+			for (const node of Array.from(root.querySelectorAll("canvas, img"))) pushBox(node);
+			for (const node of Array.from(root.querySelectorAll("div, span, p"))) if (String(node?.textContent || "").trim().length >= 4) pushBox(node);
+		} catch {}
+		try {
+			for (const node of Array.from(el.querySelectorAll?.("canvas, img") ?? [])) pushBox(node);
+		} catch {}
+		try {
+			for (const doc of collectSameOriginFrameDocs(el)) for (const node of Array.from(doc.querySelectorAll("canvas, img"))) pushBox(node);
+		} catch {}
+		if (boxes.length === 0) return null;
+		const left = Math.min(...boxes.map((b) => b.left));
+		const top = Math.min(...boxes.map((b) => b.top));
+		const right = Math.max(...boxes.map((b) => b.left + b.width));
+		const bottom = Math.max(...boxes.map((b) => b.top + b.height));
+		if (right - left < 32 || bottom - top < 32) return null;
+		return {
+			left,
+			top,
+			width: right - left,
+			height: bottom - top
+		};
+	};
+	var cropExactly = async (fullDataUrl, rect, viewport) => {
+		const doc = typeof document !== "undefined" ? document : null;
+		if (!doc || typeof doc.createElement !== "function") return null;
+		const ImageCtor = doc.defaultView && doc.defaultView.Image || (typeof Image !== "undefined" ? Image : null);
+		if (!ImageCtor) return null;
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (val) => {
+				if (settled) return;
+				settled = true;
+				resolve(val);
+			};
+			const timer = setTimeout(() => finish(null), 6e3);
+			const img = new ImageCtor();
+			img.onload = () => {
+				clearTimeout(timer);
+				try {
+					const imgW = img.naturalWidth || img.width || 0;
+					const imgH = img.naturalHeight || img.height || 0;
+					if (imgW <= 0 || imgH <= 0) return finish(null);
+					const scaleX = viewport.width > 0 ? imgW / viewport.width : 1;
+					const scaleY = viewport.height > 0 ? imgH / viewport.height : 1;
+					const sx = Math.max(0, Math.floor(rect.left * scaleX));
+					const sy = Math.max(0, Math.floor(rect.top * scaleY));
+					const sw = Math.min(imgW - sx, Math.ceil(rect.width * scaleX));
+					const sh = Math.min(imgH - sy, Math.ceil(rect.height * scaleY));
+					if (sw <= 8 || sh <= 8) return finish(null);
+					const MAX_SIDE = 1024;
+					let outW = sw;
+					let outH = sh;
+					if (outW > MAX_SIDE || outH > MAX_SIDE) {
+						const ratio = Math.min(MAX_SIDE / outW, MAX_SIDE / outH);
+						outW = Math.max(1, Math.round(outW * ratio));
+						outH = Math.max(1, Math.round(outH * ratio));
+					}
+					const canvas = doc.createElement("canvas");
+					canvas.width = outW;
+					canvas.height = outH;
+					const ctx = canvas.getContext && canvas.getContext("2d");
+					if (!ctx) return finish(null);
+					ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+					const out = canvas.toDataURL("image/jpeg", .92);
+					finish(typeof out === "string" && out.startsWith("data:image/") ? out : null);
+				} catch {
+					finish(null);
+				}
+			};
+			img.onerror = () => {
+				clearTimeout(timer);
+				finish(null);
+			};
+			try {
+				img.src = fullDataUrl;
+			} catch {
+				finish(null);
+			}
+		});
+	};
+	var exportImageSrcAsDataUrl = async (src) => {
+		const doc = typeof document !== "undefined" ? document : null;
+		if (!doc || typeof doc.createElement !== "function") return null;
+		const ImageCtor = doc.defaultView && doc.defaultView.Image || (typeof Image !== "undefined" ? Image : null);
+		if (!ImageCtor) return null;
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (val) => {
+				if (settled) return;
+				settled = true;
+				resolve(val);
+			};
+			const timer = setTimeout(() => finish(null), 6e3);
+			const img = new ImageCtor();
+			img.onload = () => {
+				clearTimeout(timer);
+				try {
+					const w = img.naturalWidth || img.width || 0;
+					const h = img.naturalHeight || img.height || 0;
+					if (w <= 0 || h <= 0) return finish(null);
+					const canvas = doc.createElement("canvas");
+					canvas.width = w;
+					canvas.height = h;
+					const ctx = canvas.getContext && canvas.getContext("2d");
+					if (!ctx) return finish(null);
+					ctx.drawImage(img, 0, 0, w, h);
+					const out = canvas.toDataURL("image/png");
+					finish(typeof out === "string" && out.startsWith("data:image/") ? out : null);
+				} catch {
+					finish(null);
+				}
+			};
+			img.onerror = () => {
+				clearTimeout(timer);
+				finish(null);
+			};
+			try {
+				img.src = src;
+			} catch {
+				finish(null);
+			}
+		});
+	};
+	var blobToImageDataUrl = (blob) => new Promise((resolve) => {
+		if (!blob || typeof FileReader === "undefined") return resolve(null);
+		let settled = false;
+		const finish = (val) => {
+			if (settled) return;
+			settled = true;
+			resolve(val);
+		};
+		const timer = setTimeout(() => finish(null), 6e3);
+		try {
+			const reader = new FileReader();
+			reader.onloadend = () => {
+				clearTimeout(timer);
+				const out = typeof reader.result === "string" ? reader.result : "";
+				finish(out.startsWith("data:image/") ? out : null);
+			};
+			reader.onerror = () => {
+				clearTimeout(timer);
+				finish(null);
+			};
+			reader.readAsDataURL(blob);
+		} catch {
+			clearTimeout(timer);
+			finish(null);
+		}
+	});
+	var fetchImageViaGmXhr = (url, signal) => {
+		const xhr = typeof GM_xmlhttpRequest !== "undefined" ? GM_xmlhttpRequest : null;
+		if (!xhr) return Promise.resolve(null);
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (val) => {
+				if (settled) return;
+				settled = true;
+				resolve(val);
+			};
+			const timer = setTimeout(() => finish(null), 9e3);
+			signal?.addEventListener("abort", () => {
+				clearTimeout(timer);
+				finish(null);
+			}, { once: true });
+			try {
+				xhr({
+					url,
+					method: "GET",
+					responseType: "blob",
+					timeout: 9e3,
+					onload: async (res) => {
+						clearTimeout(timer);
+						if (res && res.status >= 200 && res.status < 300 && res.response) {
+							const out = await blobToImageDataUrl(res.response);
+							return finish(out);
+						}
+						finish(null);
+					},
+					onerror: () => {
+						clearTimeout(timer);
+						finish(null);
+					},
+					ontimeout: () => {
+						clearTimeout(timer);
+						finish(null);
+					}
+				});
+			} catch {
+				clearTimeout(timer);
+				finish(null);
+			}
+		});
+	};
+	var lastCaptureChannel = "none";
+	var lastCaptureFailures = [];
+	var lastCaptureUsedShadow = false;
+	var setLastCaptureUsedShadow = (v) => {
+		lastCaptureUsedShadow = v;
+	};
+	var getLastCaptureUsedShadow = () => lastCaptureUsedShadow;
+	var isUniformPixelBuffer = (data, pixelCount) => {
+		const n = pixelCount ?? Math.floor(data.length / 4);
+		if (n <= 0) return true;
+		let minR = 255;
+		let maxR = 0;
+		let minG = 255;
+		let maxG = 0;
+		let minB = 255;
+		let maxB = 0;
+		const step = Math.max(1, Math.floor(n / 4096));
+		for (let i = 0; i < n; i += step) {
+			const off = i * 4;
+			if (off + 2 >= data.length) break;
+			const r = data[off];
+			const g = data[off + 1];
+			const b = data[off + 2];
+			if (r < minR) minR = r;
+			if (r > maxR) maxR = r;
+			if (g < minG) minG = g;
+			if (g > maxG) maxG = g;
+			if (b < minB) minB = b;
+			if (b > maxB) maxB = b;
+		}
+		const RANGE = 12;
+		return maxR - minR < RANGE && maxG - minG < RANGE && maxB - minB < RANGE;
+	};
+	var isCanvasEffectivelyBlank = (canvas) => {
+		try {
+			const ctx = canvas.getContext?.("2d");
+			if (!ctx || typeof ctx.getImageData !== "function") return false;
+			const w = canvas.width || 0;
+			const h = canvas.height || 0;
+			if (w < 8 || h < 8) return true;
+			const sampleW = Math.min(64, w);
+			const sampleH = Math.min(64, h);
+			const sx = Math.max(0, Math.floor((w - sampleW) / 2));
+			const sy = Math.max(0, Math.floor((h - sampleH) / 2));
+			const data = ctx.getImageData(sx, sy, sampleW, sampleH)?.data;
+			if (!data || data.length < 16) return false;
+			return isUniformPixelBuffer(data, sampleW * sampleH);
+		} catch {
+			return false;
+		}
+	};
+	var collectBackgroundImageUrls = (dialog, limit = 12) => {
+		const urls = [];
+		const scopes = [];
+		try {
+			scopes.push(dialog);
+		} catch {}
+		try {
+			scopes.push(...getRelatedShadowRoots(dialog));
+		} catch {}
+		const win = (() => {
+			try {
+				return dialog?.ownerDocument?.defaultView ?? globalThis?.window;
+			} catch {
+				return globalThis?.window;
+			}
+		})();
+		for (const scope of scopes) try {
+			const nodes = Array.from(scope.querySelectorAll("*")).slice(0, 300);
+			for (const el of nodes) {
+				let bg = "";
+				try {
+					bg = win?.getComputedStyle?.(el)?.backgroundImage || "";
+				} catch {}
+				if (!bg || bg === "none") continue;
+				const re = /url\((['"]?)([^'")]+)\1\)/g;
+				let m;
+				while (m = re.exec(bg)) {
+					const u = m[2];
+					if (u && !urls.includes(u)) urls.push(u);
+					if (urls.length >= limit) return urls;
+				}
+			}
+		} catch {}
+		return urls;
+	};
+	var collectFromDialogAndShadowRoots = (dialog, selector) => {
+		const out = [];
+		let usedShadow = false;
+		try {
+			const own = Array.from(dialog.querySelectorAll(selector));
+			out.push(...own);
+		} catch {}
+		try {
+			for (const root of getRelatedShadowRoots(dialog)) try {
+				const found = Array.from(root.querySelectorAll(selector));
+				if (found.length > 0) usedShadow = true;
+				out.push(...found);
+			} catch {}
+		} catch {}
+		setLastCaptureUsedShadow(usedShadow);
+		return out;
+	};
+	var getLastCaptchaCaptureInfo = () => ({
+		channel: lastCaptureChannel,
+		failures: [...lastCaptureFailures]
+	});
+	var fetchFrameAssetsViaGmXhr = async (frameSrc, signal) => {
+		const xhr = typeof GM_xmlhttpRequest !== "undefined" ? GM_xmlhttpRequest : null;
+		if (!xhr || !frameSrc || !/^https?:\/\//i.test(frameSrc)) return null;
+		const html = await new Promise((resolve) => {
+			let settled = false;
+			const finish = (v) => {
+				if (settled) return;
+				settled = true;
+				resolve(v);
+			};
+			const timer = setTimeout(() => finish(null), 9e3);
+			signal?.addEventListener("abort", () => {
+				clearTimeout(timer);
+				finish(null);
+			}, { once: true });
+			try {
+				xhr({
+					url: frameSrc,
+					method: "GET",
+					timeout: 9e3,
+					onload: (res) => {
+						clearTimeout(timer);
+						if (res && res.status >= 200 && res.status < 300 && typeof res.responseText === "string") finish(res.responseText);
+						else finish(null);
+					},
+					onerror: () => {
+						clearTimeout(timer);
+						finish(null);
+					},
+					ontimeout: () => {
+						clearTimeout(timer);
+						finish(null);
+					}
+				});
+			} catch {
+				clearTimeout(timer);
+				finish(null);
+			}
+		});
+		if (!html) return null;
+		let instruction = "";
+		try {
+			instruction = extractCaptchaInstruction(html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim());
+		} catch {}
+		let imageDataUrl = null;
+		try {
+			const dataUri = html.match(/data:image\/(?:png|jpe?g|webp);base64,[A-Za-z0-9+/=]{200,}/);
+			if (dataUri) imageDataUrl = dataUri[0];
+			else {
+				const urlCandidates = [];
+				const bgRe = /url\(\s*['"]?(https?:\/\/[^'")\s]+)['"]?\s*\)/gi;
+				let m;
+				while (m = bgRe.exec(html)) urlCandidates.push(m[1]);
+				const imgRe = /<img[^>]+src=["'](https?:\/\/[^"']+)["']/gi;
+				while (m = imgRe.exec(html)) urlCandidates.push(m[1]);
+				const target = urlCandidates.find((u) => /captcha|verify|slide|puzzle|bg|background/i.test(u)) || urlCandidates[0];
+				if (target) imageDataUrl = await fetchImageViaGmXhr(target, signal);
+			}
+		} catch {}
+		return {
+			instruction,
+			imageDataUrl,
+			note: `跨域iframe源码抓取：文字=${instruction ? "有" : "无"} 图片=${imageDataUrl ? "有" : "无"}`
+		};
+	};
+	var tryCaptureFromImages = async (imgs, usedShadow, signal) => {
+		for (const img of imgs) {
+			let src = "";
+			try {
+				src = img.currentSrc || img.src || "";
+			} catch {
+				continue;
+			}
+			if (!src) continue;
+			try {
+				const r = img.getBoundingClientRect();
+				if (r.width < 40 || r.height < 20) continue;
+			} catch {}
+			if (/^data:image\//.test(src)) {
+				lastCaptureChannel = usedShadow ? "shadow-img" : "img-data";
+				return {
+					result: src,
+					el: img
+				};
+			}
+			if (!/^https?:\/\//i.test(src)) continue;
+			const sameOrigin = await exportImageSrcAsDataUrl(src);
+			if (sameOrigin) {
+				lastCaptureChannel = usedShadow ? "shadow-img" : "img-same-origin";
+				return {
+					result: sameOrigin,
+					el: img
+				};
+			}
+			lastCaptureFailures.push("IMG_CORS_OR_CANVAS_TAINTED");
+			const viaXhr = await fetchImageViaGmXhr(src, signal);
+			if (viaXhr) {
+				lastCaptureChannel = usedShadow ? "shadow-img" : "img-gm-xhr";
+				return {
+					result: viaXhr,
+					el: img
+				};
+			}
+			lastCaptureFailures.push(typeof globalThis.GM_xmlhttpRequest === "function" ? "GM_XHR_FAIL" : "NO_GM_XHR");
+		}
+		return null;
+	};
+	var captureCaptchaImageWithGeometry = async (dialog, rect, signal) => {
+		lastCaptureChannel = "none";
+		lastCaptureFailures = [];
+		const canvases = collectFromDialogAndShadowRoots(dialog, "canvas");
+		let blankCanvasSkipped = 0;
+		for (const canvas of canvases) try {
+			const w = canvas.width || 0;
+			const h = canvas.height || 0;
+			if (w < 32 || h < 32) continue;
+			if (isCanvasEffectivelyBlank(canvas)) {
+				blankCanvasSkipped++;
+				continue;
+			}
+			const url = canvas.toDataURL("image/png");
+			if (typeof url === "string" && url.startsWith("data:image/") && url.length > 200) {
+				lastCaptureChannel = getLastCaptureUsedShadow() ? "shadow-canvas" : "canvas";
+				if (blankCanvasSkipped > 0) lastCaptureFailures.push(`BLANK_CANVAS_SKIPPED:${blankCanvasSkipped}`);
+				return {
+					image: url,
+					rect: rectOfElementOr(canvas, rect),
+					channel: lastCaptureChannel
+				};
+			}
+		} catch {
+			lastCaptureFailures.push("CANVAS_TAINTED");
+		}
+		if (canvases.length === 0) lastCaptureFailures.push("NO_CANVAS");
+		else if (blankCanvasSkipped > 0) lastCaptureFailures.push(`BLANK_CANVAS_SKIPPED:${blankCanvasSkipped}`);
+		const imgs = collectFromDialogAndShadowRoots(dialog, "img");
+		const imgResult = await tryCaptureFromImages(imgs, getLastCaptureUsedShadow(), signal);
+		if (imgResult) return {
+			image: imgResult.result,
+			rect: rectOfElementOr(imgResult.el, rect),
+			channel: lastCaptureChannel
+		};
+		if (imgs.length === 0) lastCaptureFailures.push("NO_IMG");
+		try {
+			const bgUrls = collectBackgroundImageUrls(dialog);
+			if (bgUrls.length > 0) {
+				for (const url of bgUrls) {
+					if (/^data:image\//.test(url)) {
+						lastCaptureChannel = "bg-image";
+						return {
+							image: url,
+							rect,
+							channel: "bg-image"
+						};
+					}
+					if (!/^https?:\/\//i.test(url)) continue;
+					const viaXhr = await fetchImageViaGmXhr(url, signal);
+					if (viaXhr) {
+						lastCaptureChannel = "bg-image";
+						return {
+							image: viaXhr,
+							rect,
+							channel: "bg-image"
+						};
+					}
+				}
+				lastCaptureFailures.push("BG_IMAGE_FETCH_FAIL");
+			} else lastCaptureFailures.push("NO_BG_IMAGE");
+		} catch {}
+		const frameDocs = collectSameOriginFrameDocs(dialog);
+		if (frameDocs.length === 0) lastCaptureFailures.push("NO_SAME_ORIGIN_FRAME");
+		else for (const frameDoc of frameDocs) try {
+			const frameCanvases = Array.from(frameDoc.querySelectorAll("canvas"));
+			for (const canvas of frameCanvases) try {
+				const w = canvas.width || 0;
+				const h = canvas.height || 0;
+				if (w < 32 || h < 32) continue;
+				const url = canvas.toDataURL("image/png");
+				if (typeof url === "string" && url.startsWith("data:image/") && url.length > 200) {
+					lastCaptureChannel = "frame-canvas";
+					return {
+						image: url,
+						rect: rectOfElementOr(canvas, rect),
+						channel: "frame-canvas"
+					};
+				}
+			} catch {
+				lastCaptureFailures.push("FRAME_CANVAS_TAINTED");
+			}
+			const frameImgResult = await tryCaptureFromImages(Array.from(frameDoc.querySelectorAll("img")), false, signal);
+			if (frameImgResult) {
+				lastCaptureChannel = "frame-img";
+				return {
+					image: frameImgResult.result,
+					rect: rectOfElementOr(frameImgResult.el, rect),
+					channel: "frame-img"
+				};
+			}
+		} catch {
+			lastCaptureFailures.push("FRAME_SCAN_FAILED");
+		}
+		if (!isChromeExtensionRuntime()) {
+			if (lastCaptureFailures.length === 0) lastCaptureFailures.push("NO_IMAGE_ELEMENT");
+			store.addLog(`[取图诊断] ${describeCaptchaContentSource(dialog)}`, "warning");
+			if (isCrossOriginCaptchaFrame(dialog)) {
+				lastCaptureFailures.push("CROSS_ORIGIN_FRAME_NEEDS_EXTENSION");
+				store.addLog("验证内容位于跨域 iframe，油猴版无法截屏取图；如需自动通过请改用 Chrome 扩展版", "warning");
+			}
+			return null;
+		}
+		if (typeof window === "undefined") return null;
+		const cap = await captureVisibleTabViaExtension(signal);
+		if (!cap.ok || !cap.dataUrl) {
+			lastCaptureFailures.push(`EXT_CAPTURE_FAIL:${cap.code || "UNKNOWN"}`);
+			return null;
+		}
+		const cropped = await cropExactly(cap.dataUrl, rect, {
+			width: Number(window.innerWidth) || 0,
+			height: Number(window.innerHeight) || 0
+		});
+		if (!cropped) {
+			lastCaptureFailures.push("EXT_CROP_EMPTY");
+			return null;
+		}
+		lastCaptureChannel = "extension-screenshot";
+		return {
+			image: cropped,
+			rect,
+			channel: "extension-screenshot"
+		};
+	};
+	var extractCaptchaInstruction = (dialogText) => {
+		const txt = String(dialogText || "").replace(/\s+/g, " ").trim();
+		if (!txt) return "";
+		const m = txt.match(/(请点击[^。！!？?]{2,60}|依次点击[^。！!？?]{2,60}|点击图中[^。！!？?]{2,60}|请选出[^。！!？?]{2,60})/);
+		if (m) return m[1].trim();
+		return txt.slice(0, 60);
+	};
+	var CAPTCHA_TEXT_HINT_RE = /请点击|依次点击|点击图中|请选出|安全验证|行为验证|人机验证|安全校验/;
+	var HELPER_TEXT_RE = /等待安全验证|已暂停|刷课已暂停|检测到智慧树|待复核关键告警|运行日志|AI 设置|开始刷课|暂停刷课|面板已就绪|安全验证指纹|安全验证DOM|已开启点选验证|不做自动处理|黑匣子/;
+	var isHelperElement = (el) => {
+		try {
+			if (!el) return false;
+			if (String(el.tagName || "").toLowerCase() === "kasa-helper-panel") return true;
+			if (typeof el.closest === "function" && el.closest("kasa-helper-panel, .kasa-card")) return true;
+			const id = String(el.id || "");
+			const cls = String(el.className || "");
+			if (/kasa-helper|kasa-card/i.test(`${id} ${cls}`)) return true;
+		} catch {}
+		return false;
+	};
+	var isDocumentLevelElement = (el) => {
+		try {
+			const tag = String(el?.tagName || "").toUpperCase();
+			return tag === "BODY" || tag === "HTML";
+		} catch {
+			return false;
+		}
+	};
+	var collectCaptchaText = (dialog, maxDepth = 5) => {
+		if (!dialog) return "";
+		const norm = (el) => String(el?.innerText || el?.textContent || "").replace(/\s+/g, " ").trim();
+		const usable = (txt) => Boolean(txt) && txt.length <= 600 && CAPTCHA_TEXT_HINT_RE.test(txt) && !HELPER_TEXT_RE.test(txt);
+		if (!isHelperElement(dialog)) {
+			const own = norm(dialog);
+			if (usable(own)) return own;
+		}
+		try {
+			if (typeof dialog.querySelectorAll === "function") {
+				const descendants = Array.from(dialog.querySelectorAll("*")).slice(0, 200);
+				for (const el of descendants) {
+					if (isHelperElement(el)) continue;
+					const txt = norm(el);
+					if (usable(txt)) return txt;
+				}
+			}
+		} catch {}
+		try {
+			for (const root of getRelatedShadowRoots(dialog)) try {
+				const rootText = norm(root);
+				if (usable(rootText)) return rootText;
+				const inner = Array.from(root.querySelectorAll("*")).slice(0, 200);
+				for (const el of inner) {
+					if (isHelperElement(el)) continue;
+					const txt = norm(el);
+					if (usable(txt)) return txt;
+				}
+			} catch {}
+		} catch {}
+		let cur = dialog;
+		let depth = 0;
+		while (cur && depth < maxDepth) {
+			cur = cur.parentElement ?? null;
+			depth++;
+			if (!cur) break;
+			if (isDocumentLevelElement(cur)) break;
+			if (isHelperElement(cur)) break;
+			const txt = norm(cur);
+			if (usable(txt)) return txt;
+		}
+		return isHelperElement(dialog) ? "" : norm(dialog);
+	};
+	var resolveClickTarget = (doc, x, y, fallback) => {
+		try {
+			const el = doc.elementFromPoint?.(x, y);
+			if (el && el.dispatchEvent) return el;
+		} catch {}
+		return fallback;
+	};
+	var resolveCaptchaContainer = (dialog) => {
+		if (!dialog) return null;
+		try {
+			if (String(dialog.tagName || "").toUpperCase() === "IFRAME") return dialog;
+		} catch {}
+		const hasVisual = (el) => {
+			const roots = [];
+			try {
+				if (typeof el.querySelectorAll === "function") roots.push(el);
+			} catch {}
+			try {
+				roots.push(...getRelatedShadowRoots(el));
+			} catch {}
+			for (const scope of roots) try {
+				const canvases = scope.querySelectorAll ? Array.from(scope.querySelectorAll("canvas")) : [];
+				for (const c of canvases) if ((c.width || 0) >= 32 && (c.height || 0) >= 32) return true;
+				const imgs = scope.querySelectorAll ? Array.from(scope.querySelectorAll("img")) : [];
+				for (const i of imgs) try {
+					const r = i.getBoundingClientRect();
+					if (r.width >= 40 && r.height >= 20) return true;
+				} catch {}
+			} catch {}
+			return false;
+		};
+		const hasText = (el) => {
+			try {
+				const t = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+				if (t.length > 0 && t.length <= 600 && CAPTCHA_TEXT_HINT_RE.test(t)) return true;
+			} catch {}
+			try {
+				for (const root of getRelatedShadowRoots(el)) {
+					const t = String(root?.textContent || "").replace(/\s+/g, " ").trim();
+					if (t.length > 0 && t.length <= 600 && CAPTCHA_TEXT_HINT_RE.test(t)) return true;
+				}
+			} catch {}
+			return false;
+		};
+		if (hasVisual(dialog) && hasText(dialog)) return dialog;
+		let deepest = null;
+		try {
+			if (typeof dialog.querySelectorAll === "function") {
+				const descendants = Array.from(dialog.querySelectorAll("*")).slice(0, 400);
+				for (const el of descendants) {
+					if (!hasVisual(el) || !hasText(el)) continue;
+					if (!deepest) {
+						deepest = el;
+						continue;
+					}
+					try {
+						if (typeof deepest.contains === "function" && deepest.contains(el)) deepest = el;
+					} catch {}
+				}
+			}
+		} catch {}
+		if (deepest) return deepest;
+		let cur = dialog;
+		let depth = 0;
+		while (cur && depth <= 6) {
+			cur = cur.parentElement ?? null;
+			depth++;
+			if (!cur) break;
+			if (hasVisual(cur) && hasText(cur)) return cur;
+		}
+		return dialog;
+	};
+	var solveClickCaptchaOnce = async (dialog, doc, instruction, signal) => {
+		if (signal?.aborted) return {
+			ok: false,
+			reason: "ABORTED"
+		};
+		const container = resolveCaptchaContainer(dialog) || dialog;
+		const rect = rectOfIncludingDescendants(container);
+		if (!rect) return {
+			ok: false,
+			reason: "NO_DIALOG_RECT"
+		};
+		let effectiveInstruction = instruction;
+		let captured = await captureCaptchaImageWithGeometry(container, rect, signal);
+		if (!captured && isCrossOriginCaptchaFrame(container)) {
+			const assets = await fetchFrameAssetsViaGmXhr(String(container?.src || ""), signal);
+			if (assets) {
+				store.addLog(`[跨域iframe] ${assets.note}`, "info");
+				if (assets.instruction && assets.instruction.length > 4) effectiveInstruction = assets.instruction;
+				if (assets.imageDataUrl) {
+					captured = {
+						image: assets.imageDataUrl,
+						rect,
+						channel: "frame-src"
+					};
+					lastCaptureChannel = "frame-src";
+				}
+			}
+		}
+		if (!captured) {
+			const info = getLastCaptchaCaptureInfo();
+			store.addLog(`取验证图失败：渠道=${info.channel} 失败原因=${info.failures.join(",") || "未知"}`, "warning");
+			return {
+				ok: false,
+				reason: "NO_IMAGE_SOURCE",
+				detail: info.failures.join(",") || "未知"
+			};
+		}
+		store.addLog(`验证图已取到：渠道=${getLastCaptchaCaptureInfo().channel}`, "info");
+		const useTwoPass = isCompoundCaptchaInstruction(effectiveInstruction);
+		if (useTwoPass) store.addLog(`提示含多个约束（颜色/大小写/朝向等），启用两段式拆解`, "info");
+		const vision = useTwoPass ? await queryCaptchaVisionTargetTwoPass(effectiveInstruction, captured.image, signal) : await queryCaptchaVisionTarget(effectiveInstruction, captured.image, signal);
+		if (!vision.ok) return {
+			ok: false,
+			reason: vision.reason,
+			detail: vision.detail
+		};
+		const geo = captured.rect;
+		if (!geo || geo.width < 24 || geo.height < 24) return {
+			ok: false,
+			reason: "NO_DIALOG_RECT",
+			detail: "取图几何无效"
+		};
+		const clientX = Math.round(geo.left + vision.target.x * geo.width);
+		const clientY = Math.round(geo.top + vision.target.y * geo.height);
+		const target = resolveClickTarget(doc, clientX, clientY, container);
+		store.addLog(`点选验证落点 (${clientX},${clientY})  基准矩形=${Math.round(geo.left)},${Math.round(geo.top)} ${Math.round(geo.width)}x${Math.round(geo.height)} 归一化=(${vision.target.x},${vision.target.y})`, "info");
+		if (!await clickAtPointLikeHuman(target, {
+			x: clientX,
+			y: clientY
+		}, { signal })) return {
+			ok: false,
+			reason: "CLICK_NOT_DISPATCHED",
+			detail: vision.target.reason
+		};
+		return {
+			ok: true,
+			detail: `点(${clientX},${clientY}) ${vision.target.reason}`.trim()
+		};
+	};
+	var solveClickCaptcha = async (dialog, doc, instruction, stillVisible, signal) => {
+		let lastReason = "";
+		let lastDetail = "";
+		for (let attempt = 1; attempt <= MAX_AUTO_ATTEMPTS; attempt++) {
+			if (signal?.aborted) return {
+				ok: false,
+				reason: "ABORTED"
+			};
+			const res = await solveClickCaptchaOnce(dialog, doc, instruction, signal);
+			if (!res.ok) {
+				lastReason = res.reason || "UNKNOWN";
+				lastDetail = res.detail || "";
+				store.addLog(`点选验证第 ${attempt}/${MAX_AUTO_ATTEMPTS} 次未成功：${lastReason}${lastDetail ? ` | ${lastDetail}` : ""}`, "warning");
+				if ([
+					"NO_IMAGE_SOURCE",
+					"NO_DIALOG_RECT",
+					"NO_BASE_URL",
+					"NO_MODEL",
+					"NOT_JSON",
+					"NOT_OBJECT",
+					"REFUSED",
+					"ANALYSIS_ONLY",
+					"BLANK_IMAGE",
+					"MODEL_NOT_FOUND",
+					"EMPTY_CONTENT",
+					"COORDS_OUT_OF_RANGE"
+				].includes(lastReason)) return {
+					ok: false,
+					reason: lastReason,
+					detail: lastDetail
+				};
+				continue;
+			}
+			try {
+				await sleep(1800, signal);
+			} catch {
+				return {
+					ok: false,
+					reason: "ABORTED"
+				};
+			}
+			let confirmed = false;
+			if (!stillVisible()) {
+				try {
+					await sleep(900, signal);
+				} catch {
+					return {
+						ok: false,
+						reason: "ABORTED"
+					};
+				}
+				confirmed = !stillVisible();
+			}
+			if (confirmed) {
+				store.addLog("点选验证已通过（弹窗连续两次确认消失）", "success");
+				return {
+					ok: true,
+					detail: res.detail
+				};
+			}
+			lastReason = "DIALOG_STILL_VISIBLE";
+			lastDetail = res.detail || "";
+		}
+		return {
+			ok: false,
+			reason: lastReason || "EXHAUSTED",
+			detail: lastDetail
+		};
+	};
 	var zhihuishuSwitchCooldownUntil = 0;
 	var attemptedSwitchLessonKeys = new Set();
 	var consecutiveSwitchFailures = 0;
 	var MAX_CONSECUTIVE_SWITCH_FAILURES = 2;
 	var autoStoppedBySwitchFailures = false;
+	var captchaWaitTimedOut = false;
 	var isZhihuishuAutoStopped = () => autoStoppedBySwitchFailures;
+	var isZhihuishuCaptchaWaitTimedOut = () => captchaWaitTimedOut;
 	var clearZhihuishuAutoStop = () => {
 		autoStoppedBySwitchFailures = false;
+		captchaWaitTimedOut = false;
 		consecutiveSwitchFailures = 0;
 		attemptedSwitchLessonKeys.clear();
 	};
@@ -29193,33 +31059,127 @@ input:checked + .toggle-slider:before {
 		const fallbackText = (dialog.innerText || dialog.textContent || "").trim().slice(0, 80);
 		return titleText || fallbackText || "popup-dialog";
 	};
+	var shellFallbackLoggedAt = 0;
+	var logShellFallbackOnce = () => {
+		const now = Date.now();
+		if (now - shellFallbackLoggedAt < 3e5) return;
+		shellFallbackLoggedAt = now;
+		store.addLog("[安全验证] tier1 仅命中外壳（无可视尺寸），继续向上层/自定义容器查找", "info");
+	};
+	var collectCaptchaScanDocs = (doc) => {
+		const docs = [doc];
+		if (!doc) return docs;
+		try {
+			const root = doc.documentElement;
+			if (!root || typeof root.querySelectorAll !== "function") return docs;
+			const frames = getAllNestedIframes(root).slice(0, 8);
+			for (const frame of frames) try {
+				const inner = frame?.contentDocument;
+				if (inner && typeof inner.querySelectorAll === "function") docs.push(inner);
+			} catch {}
+		} catch {}
+		return docs;
+	};
+	var CAPTCHA_STRONG_TEXT_RE = /请完成安全验证|完成安全验证|行为验证|人机验证|滑动拼图验证|安全校验|安全验证/;
+	var CAPTCHA_INSTRUCTION_TEXT_RE = /请点击|依次点击|点击图中|拖动滑块|滑动到最右|向右拖动|拖动下方滑块|请拖动|完成拼图/;
+	var CAPTCHA_CLICK_TARGET_TEXT_RE = /(?:大写|小写|字母|数字|汉字|文字|字符|图形|颜色一样|颜色相同|形状相同|侧向|倒置|旋转|正的|竖着|横着|相同的)/;
+	var NON_CAPTCHA_TEXT_RE = /AI随堂练习|随堂练习|随堂测验|\[(?:单选|多选|判断)题?\]|提交作答/;
+	var looksLikeCaptchaText = (txt) => {
+		if (!txt) return false;
+		if (NON_CAPTCHA_TEXT_RE.test(txt)) return false;
+		if (CAPTCHA_STRONG_TEXT_RE.test(txt)) return true;
+		if (CAPTCHA_INSTRUCTION_TEXT_RE.test(txt) && CAPTCHA_CLICK_TARGET_TEXT_RE.test(txt)) return true;
+		return false;
+	};
 	var findVisibleZhihuishuCaptchaDialog = (doc) => {
 		if (!doc || typeof doc.querySelectorAll !== "function") return null;
+		const scanDocs = collectCaptchaScanDocs(doc);
+		for (const scanDoc of scanDocs) {
+			const found = findCaptchaDialogInDoc(scanDoc);
+			if (found) return found;
+		}
+		return null;
+	};
+	var findCaptchaDialogInDoc = (doc) => {
+		if (!doc || typeof doc.querySelectorAll !== "function") return null;
 		const isNotHelper = (el) => !(typeof el.closest === "function" && el.closest("kasa-helper-panel, .kasa-card"));
-		const knownCandidates = Array.from(doc.querySelectorAll(".yidun_modal, .yidun_popup, .geetest_panel, .geetest_box, .nc_wrapper, [class*=\"captcha-modal\"], [class*=\"captchaModal\"], [class*=\"safety-verify\"], [class*=\"safetyVerify\"], [class*=\"security-verify\"], [class*=\"verify-dialog\"], [class*=\"verifyDialog\"]"));
+		const isHidden = (el) => isElementOrAncestorHiddenStrict(el, doc);
+		const isContentlessShell = (el) => {
+			try {
+				const r = el.getBoundingClientRect?.();
+				const hasArea = Boolean(r && r.width >= 32 && r.height >= 32);
+				if ((el.tagName || "").toUpperCase() === "IFRAME") return !hasArea;
+				const childCount = el.children?.length ?? 0;
+				const txt = getNormalizedText(el);
+				if (hasArea && (childCount > 0 || txt.length > 0)) return false;
+				if (!hasArea) return true;
+				return childCount === 0 && txt.length === 0;
+			} catch {
+				return false;
+			}
+		};
+		const knownCaptchaSelectors = [
+			".yidun_modal",
+			".yidun_popup",
+			".yidun_panel",
+			".yidun_intelli-tips",
+			".geetest_panel",
+			".geetest_box",
+			".geetest_holder",
+			".geetest_widget",
+			".nc_wrapper",
+			".nc-container",
+			".slide-verify",
+			"[id*=\"captcha\" i]",
+			"[class*=\"captcha-modal\"]",
+			"[class*=\"captchaModal\"]",
+			"[class*=\"slide-verify\"]",
+			"[class*=\"safety-verify\"]",
+			"[class*=\"safetyVerify\"]",
+			"[class*=\"security-verify\"]",
+			"[class*=\"verify-dialog\"]",
+			"[class*=\"verifyDialog\"]",
+			"[class*=\"verify-box\"]",
+			"[class*=\"verifyBox\"]",
+			"iframe[src*=\"cstaticdun\"]",
+			"iframe[src*=\"yidun\"]",
+			"iframe[src*=\"captcha\"]",
+			"iframe[src*=\"necaptcha\"]",
+			"iframe[src*=\"verify\"]",
+			"iframe[src*=\"geetest\"]",
+			"iframe[src*=\"aliyun\"]"
+		].join(", ");
+		const knownCandidates = Array.from(doc.querySelectorAll(knownCaptchaSelectors));
+		let shellFallback = null;
 		for (const el of knownCandidates) {
-			if (!isNotHelper(el) || isElementOrAncestorHidden(el, doc)) continue;
+			if (!isNotHelper(el) || isHidden(el)) continue;
 			const txt = getNormalizedText(el);
-			if (/(?:AI随堂练习|随堂练习|随堂测验|\[(?:单选|多选|判断)题?\])/.test(txt)) continue;
+			if (NON_CAPTCHA_TEXT_RE.test(txt)) continue;
+			if (isContentlessShell(el)) {
+				if (!shellFallback) shellFallback = el;
+				continue;
+			}
 			return el;
 		}
+		if (shellFallback) {
+			const frameHit = findCaptchaFrameInDocument(doc);
+			if (frameHit) return frameHit.el;
+		}
 		const modalCandidates = Array.from(doc.querySelectorAll(".el-dialog, .el-dialog__wrapper, .el-overlay-dialog, .el-overlay, [role=\"dialog\"], [class*=\"dialog\"], [class*=\"modal\"], [class*=\"popup\"], [class*=\"verify\"]")).filter((el) => {
-			if (!isNotHelper(el) || isElementOrAncestorHidden(el, doc)) return false;
+			if (!isNotHelper(el) || isHidden(el)) return false;
 			const txt = getNormalizedText(el);
 			if (!txt || txt.length > 300) return false;
-			if (/(?:AI随堂练习|随堂练习|随堂测验|\[(?:单选|多选|判断)题?\]|提交作答)/.test(txt)) return false;
-			if (/请完成安全验证|行为验证|人机验证|滑动拼图验证|安全校验/.test(txt)) return true;
-			if (/安全验证/.test(txt) && /(?:点击|拖动|滑动|拼图|验证码|立方体|验证|刷新)/.test(txt)) return true;
-			if (/请点击.*(?:大写|小写|汉字|字母|图形|颜色一样|依次点击)/.test(txt)) return true;
-			return false;
+			if (NON_CAPTCHA_TEXT_RE.test(txt)) return false;
+			return looksLikeCaptchaText(txt);
 		});
 		if (modalCandidates.length > 0) return modalCandidates.find((node, i, arr) => !arr.some((other, j) => i !== j && typeof node.contains === "function" && node.contains(other))) || modalCandidates[0];
+		if (shellFallback) logShellFallbackOnce();
 		const genericCaptchaCandidates = Array.from(doc.querySelectorAll("[class*=\"mask\"], [class*=\"overlay\"], [class*=\"box\"], [class*=\"wrap\"], [class*=\"card\"], [class*=\"panel\"], [class*=\"captcha\"], [class*=\"check\"], div")).filter((el) => {
-			if (!isNotHelper(el) || isElementOrAncestorHidden(el, doc)) return false;
+			if (!isNotHelper(el) || isHidden(el)) return false;
 			const txt = getNormalizedText(el);
 			if (txt.length < 4 || txt.length > 220) return false;
-			if (/(?:AI随堂练习|随堂练习|随堂测验|\[(?:单选|多选|判断)题?\]|提交作答)/.test(txt)) return false;
-			return /请完成安全验证|行为验证|人机验证|滑动拼图验证|请点击.*(?:立方体|颜色一样|依次点击)/.test(txt);
+			if (NON_CAPTCHA_TEXT_RE.test(txt)) return false;
+			return looksLikeCaptchaText(txt);
 		});
 		if (genericCaptchaCandidates.length === 0) return null;
 		return genericCaptchaCandidates.find((node, i, arr) => !arr.some((other, j) => i !== j && typeof node.contains === "function" && node.contains(other))) || genericCaptchaCandidates[0];
@@ -29239,6 +31199,12 @@ input:checked + .toggle-slider:before {
 			const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
 			if (typeof AudioCtx === "function") {
 				const ctx = new AudioCtx();
+				if (ctx.state !== "running") {
+					try {
+						ctx.close?.();
+					} catch {}
+					return;
+				}
 				const osc = ctx.createOscillator();
 				const gain = ctx.createGain();
 				osc.type = "sine";
@@ -29962,8 +31928,15 @@ input:checked + .toggle-slider:before {
 			let isHandlingFinish = false;
 			let isRecoveringPause = false;
 			let isWaitingForCaptcha = false;
+			let isExitingCaptchaWait = false;
 			let captchaTitleTimer = null;
 			let savedDocTitle = null;
+			let captchaWaitStartedAt = 0;
+			let captchaGoneStrikes = 0;
+			let captchaResumeFailures = 0;
+			let captchaAutoSolveSig = "";
+			let captchaDiagnosticSig = "";
+			let maskMutationAt = 0;
 			let startedActiveEl = null;
 			let startedIconFingerprint = "";
 			let lessonStartedAt = Date.now();
@@ -29982,9 +31955,76 @@ input:checked + .toggle-slider:before {
 					savedDocTitle = null;
 				}
 			};
+			const getCaptchaSignature = (dialog) => {
+				return `${getElementClassString(dialog).trim().slice(0, 60)}::${getNormalizedText(dialog).slice(0, 80)}`;
+			};
+			const recordCaptchaDiagnostic = (dialog) => {
+				try {
+					const sig = getCaptchaSignature(dialog);
+					if (!sig || sig === captchaDiagnosticSig) return;
+					captchaDiagnosticSig = sig;
+					const html = String(dialog.outerHTML || "").replace(/\s+/g, " ").slice(0, 800);
+					let rectDesc = "n/a";
+					try {
+						const r = dialog.getBoundingClientRect?.();
+						if (r) rectDesc = `${Math.round(r.width)}x${Math.round(r.height)}@(${Math.round(r.left)},${Math.round(r.top)})`;
+					} catch {}
+					let styleDesc = "n/a";
+					try {
+						const cs = (doc?.defaultView)?.getComputedStyle?.(dialog);
+						if (cs) styleDesc = `display=${cs.display} visibility=${cs.visibility} opacity=${cs.opacity}`;
+					} catch {}
+					store.addLog(`[安全验证指纹] 尺寸=${rectDesc} 样式=${styleDesc} 文本长度=${getNormalizedText(dialog).length} shadowRoot=${dialog.shadowRoot ? "open" : "none"} 捕获影子根数=${getCapturedShadowRoots().length}`, "info");
+					store.addLog(`[安全验证DOM] ${html || "(元素 outerHTML 为空——内容极可能在 closed shadow root 内)"}`, "info");
+				} catch {}
+			};
+			const tryAutoSolveCaptcha = async (dialog) => {
+				if (!store.config.captchaAutoSolve) return false;
+				const sig = getCaptchaSignature(dialog);
+				if (sig && sig === captchaAutoSolveSig) return false;
+				const dialogText = collectCaptchaText(dialog);
+				let instruction = extractCaptchaInstruction(dialogText);
+				const crossOriginFrame = isCrossOriginCaptchaFrame(dialog);
+				if (crossOriginFrame) {
+					const frameSrc = String(dialog?.src || "");
+					if (inferCaptchaKindFromFrameSrc(frameSrc) === "slider") {
+						store.addLog(`该验证是滑块类（iframe=${frameSrc.slice(0, 60)}），不做自动处理，请人工完成`, "warning");
+						return false;
+					}
+				}
+				if (!isClickStyleCaptchaInstruction(instruction) && crossOriginFrame) {
+					instruction = "请按图中提示点击正确的目标（提示文字请在图片中自行识别）";
+					store.addLog("验证容器是跨域 iframe，无法读取指令文字，改为让视觉模型从截图里同时识别提示与目标", "info");
+				}
+				if (!isClickStyleCaptchaInstruction(instruction)) {
+					store.addLog(`检测到的验证不是点选图形类（指令="${instruction.slice(0, 40)}" 文本长度=${dialogText.length}），不做自动处理，请人工完成`, "warning");
+					return false;
+				}
+				captchaAutoSolveSig = sig;
+				recordZhihuishuFlightEvent("尝试自动完成点选验证", instruction, doc);
+				store.addLog(`已开启点选验证自动处理，正在识别目标：${instruction}`, "info");
+				const res = await solveClickCaptcha(dialog, doc, instruction, () => Boolean(findVisibleZhihuishuCaptchaDialog(doc)), context.signal);
+				if (res.ok) {
+					recordZhihuishuFlightEvent("安全验证自动通过", res.detail || "", doc);
+					store.addLog(`安全验证已自动通过：${res.detail || ""}`, "success");
+					return true;
+				}
+				recordZhihuishuFlightEvent("安全验证自动处理失败", `${res.reason || "未知"}${res.detail ? ` | ${res.detail}` : ""}`, doc);
+				const advice = describeCaptchaSolveFailure(res.reason, res.detail);
+				store.addLog(`点选验证自动处理失败（${res.reason || "未知"}）：${advice}，已停止重试，请手动完成验证`, "error");
+				return false;
+			};
 			const enterCaptchaWait = () => {
 				if (isWaitingForCaptcha) return;
+				if (captchaWaitTimedOut) {
+					if (Boolean(findVisibleZhihuishuCaptchaDialog(doc))) return;
+					captchaWaitTimedOut = false;
+					captchaGoneStrikes = 0;
+				}
 				isWaitingForCaptcha = true;
+				captchaWaitStartedAt = Date.now();
+				captchaGoneStrikes = 0;
+				captchaResumeFailures = 0;
 				const lessonTitle = getLessonTitle();
 				recordZhihuishuFlightEvent("检测到安全验证弹窗", lessonTitle, doc);
 				store.updateProgress({
@@ -30009,20 +32049,111 @@ input:checked + .toggle-slider:before {
 					}
 				} catch {}
 				notifyUserCaptchaRequired(lessonTitle);
+				const dialog = findVisibleZhihuishuCaptchaDialog(doc);
+				if (dialog) {
+					recordCaptchaDiagnostic(dialog);
+					if (store.config.captchaAutoSolve) tryAutoSolveCaptcha(dialog).then((solved) => {
+						if (solved && isWaitingForCaptcha && !settled && context.isCurrent()) captchaGoneStrikes = 0;
+					});
+				}
+			};
+			const isCaptchaReallyGone = () => {
+				if (findVisibleZhihuishuCaptchaDialog(doc)) {
+					captchaGoneStrikes = 0;
+					return false;
+				}
+				captchaGoneStrikes += 1;
+				return captchaGoneStrikes >= 2;
+			};
+			const checkCaptchaWaitTimeout = () => {
+				if (!isWaitingForCaptcha || !captchaWaitStartedAt) return false;
+				const limit = Math.max(500, Number(store.config.captchaWaitGiveUpMs) || 6e5);
+				const waited = Date.now() - captchaWaitStartedAt;
+				if (waited < limit) {
+					const remindEvery = 18e4;
+					if (waited >= remindEvery && Math.floor(waited / remindEvery) > Math.floor((waited - 2e3) / remindEvery)) notifyUserCaptchaRequired(getLessonTitle());
+					return false;
+				}
+				isWaitingForCaptcha = false;
+				captchaWaitTimedOut = true;
+				restoreCaptchaTitle();
+				const mins = Math.round(waited / 6e4);
+				recordZhihuishuFlightEvent("安全验证等待超时", `${mins} 分钟未完成`, doc);
+				store.updateProgress({
+					title: getLessonTitle(),
+					status: "paused",
+					currentTime: "安全验证超时"
+				});
+				store.setCourseRunning(false);
+				store.addLog(`等待安全验证已超过 ${mins} 分钟仍未通过，已自动停止刷课以免长时间停在验证页被平台判定异常。请手动完成验证后点击【开始刷课】继续。`, "error");
+				finish(true);
+				return true;
 			};
 			const exitCaptchaWait = async () => {
-				if (!isWaitingForCaptcha) return;
-				isWaitingForCaptcha = false;
-				restoreCaptchaTitle();
-				recordZhihuishuFlightEvent("安全验证弹窗已关闭", getLessonTitle(), doc);
-				store.addLog("安全验证弹窗已关闭，正在自动恢复 1.0x 原速播放...", "success");
-				if (!settled && !isHandlingFinish && context.isCurrent() && !context.signal.aborted && videoElement && videoElement.paused && !isCurrentVideoFinished()) try {
-					videoElement.playbackRate = 1;
-					videoElement.muted = true;
-					await videoElement.play();
-					if (!settled) store.updateProgress({ status: "playing" });
-				} catch (err) {
-					store.addLog(`安全验证通过后恢复播放失败，将在下次轮询重试: ${String(err)}`, "warning");
+				if (!isWaitingForCaptcha || isExitingCaptchaWait) return;
+				isExitingCaptchaWait = true;
+				try {
+					restoreCaptchaTitle();
+					if (captchaResumeFailures === 0) {
+						recordZhihuishuFlightEvent("安全验证弹窗已关闭", getLessonTitle(), doc);
+						store.addLog("安全验证弹窗已确认关闭，正在自动恢复 1.0x 原速播放...", "success");
+					}
+					const fmt = (secs) => {
+						if (!secs || isNaN(secs)) return "00:00";
+						return `${Math.floor(secs / 60).toString().padStart(2, "0")}:${Math.floor(secs % 60).toString().padStart(2, "0")}`;
+					};
+					const resumeClock = () => {
+						try {
+							const cur = videoElement?.currentTime || 0;
+							const dur = videoElement?.duration || 0;
+							store.updateProgress({
+								title: getLessonTitle(),
+								currentTime: fmt(cur),
+								duration: fmt(dur)
+							});
+						} catch {}
+					};
+					if (!settled && !isHandlingFinish && context.isCurrent() && !context.signal.aborted && videoElement && videoElement.paused && !isCurrentVideoFinished()) try {
+						videoElement.playbackRate = 1;
+						videoElement.muted = true;
+						await videoElement.play();
+						isWaitingForCaptcha = false;
+						captchaGoneStrikes = 0;
+						captchaWaitStartedAt = 0;
+						captchaResumeFailures = 0;
+						if (!settled) {
+							store.updateProgress({ status: "playing" });
+							resumeClock();
+						}
+					} catch (err) {
+						captchaResumeFailures += 1;
+						if (captchaResumeFailures >= 3) {
+							isWaitingForCaptcha = false;
+							captchaGoneStrikes = 0;
+							captchaWaitStartedAt = 0;
+							store.setCourseRunning(false);
+							store.updateProgress({
+								status: "paused",
+								currentTime: "恢复播放失败"
+							});
+							recordZhihuishuFlightEvent("验证后恢复播放连续失败", String(err), doc);
+							store.addLog(`安全验证通过后连续 ${captchaResumeFailures} 次恢复播放失败，已停止自动恢复以免反复 play() 触发风控。请手动点击播放器继续播放: ${String(err)}`, "error");
+							finish(true);
+						} else {
+							captchaWaitStartedAt = 0;
+							captchaGoneStrikes = 1;
+							store.addLog(`安全验证通过后恢复播放失败，将在下次轮询重试: ${String(err)}`, "warning");
+						}
+					}
+					else {
+						isWaitingForCaptcha = false;
+						captchaGoneStrikes = 0;
+						captchaWaitStartedAt = 0;
+						captchaResumeFailures = 0;
+						if (!settled) resumeClock();
+					}
+				} finally {
+					isExitingCaptchaWait = false;
 				}
 			};
 			const popupAttemptMap = new WeakMap();
@@ -30135,6 +32266,45 @@ input:checked + .toggle-slider:before {
 				hostWin?.addEventListener?.("beforeunload", onPageUnload);
 				hostWin?.addEventListener?.("pagehide", onPageUnload);
 			} catch {}
+			let maskObserver = null;
+			const MASK_NODE_RE = /mask|overlay|dialog|modal|popup|verify|captcha|yidun|geetest|nc_|slide/i;
+			const CAPTCHA_NODE_HINT_RE = /verify|captcha|yidun|geetest|nc_/i;
+			const looksLikeMaskNode = (node) => {
+				if (!node || node.nodeType !== 1) return false;
+				const el = node;
+				if (typeof el.closest === "function" && el.closest("kasa-helper-panel, .kasa-card")) return false;
+				const cls = getElementClassString(el);
+				const id = String(el.id || "");
+				if (typeof el.closest === "function" && el.closest(".video-js, .vjs-control-bar, .vjs-loading-spinner") && !CAPTCHA_NODE_HINT_RE.test(cls) && !CAPTCHA_NODE_HINT_RE.test(id)) return false;
+				return MASK_NODE_RE.test(cls) || MASK_NODE_RE.test(id);
+			};
+			try {
+				const ObserverCtor = hostWin?.MutationObserver;
+				if (ObserverCtor && doc?.documentElement) {
+					maskObserver = new ObserverCtor((records) => {
+						for (const rec of records) {
+							if (settled) break;
+							if (rec.type === "childList") {
+								if ((rec.addedNodes ? Array.from(rec.addedNodes) : []).some(looksLikeMaskNode)) {
+									maskMutationAt = Date.now();
+									break;
+								}
+							} else if (rec.type === "attributes") {
+								if (looksLikeMaskNode(rec.target)) {
+									maskMutationAt = Date.now();
+									break;
+								}
+							}
+						}
+					});
+					maskObserver.observe(doc.documentElement, {
+						childList: true,
+						subtree: true,
+						attributes: true,
+						attributeFilter: ["class", "style"]
+					});
+				}
+			} catch {}
 			recordZhihuishuFlightEvent("初始化智慧树视频挂机", getLessonTitle(), doc);
 			const cleanup = () => {
 				clearInterval(checkInterval);
@@ -30145,6 +32315,10 @@ input:checked + .toggle-slider:before {
 				restoreCaptchaTitle();
 				detachVideoListeners(videoElement);
 				context.signal.removeEventListener("abort", onAbort);
+				try {
+					maskObserver?.disconnect?.();
+				} catch {}
+				maskObserver = null;
 				try {
 					hostWin?.removeEventListener?.("beforeunload", onPageUnload);
 					hostWin?.removeEventListener?.("pagehide", onPageUnload);
@@ -30330,6 +32504,41 @@ input:checked + .toggle-slider:before {
 				}
 				finish();
 			};
+			const RECHECK_STEP_MS = 350;
+			const RECHECK_ROUNDS = 2;
+			const MASK_OBSERVE_WINDOW_MS = 8e3;
+			const hasRecentMaskMutation = () => maskMutationAt > 0 && Date.now() - maskMutationAt <= 3e3;
+			const recheckBeforeResume = async () => {
+				if (settled || !context.isCurrent() || context.signal.aborted) return false;
+				if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
+				if (hasRecentMaskMutation() && isRealBrowserDom(doc)) {
+					store.addLog("检测到页面刚出现遮挡层，暂停自动恢复，先观察 8 秒等待验证弹窗渲染", "warning");
+					const observeUntil = Date.now() + MASK_OBSERVE_WINDOW_MS;
+					while (Date.now() < observeUntil) {
+						if (settled || !context.isCurrent() || context.signal.aborted) return false;
+						if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
+						try {
+							await sleep(RECHECK_STEP_MS, context.signal);
+						} catch {
+							return false;
+						}
+					}
+					if (settled || !context.isCurrent() || context.signal.aborted) return false;
+					return findVisibleZhihuishuCaptchaDialog(doc) !== null;
+				}
+				const stepMs = isRealBrowserDom(doc) ? RECHECK_STEP_MS : 0;
+				for (let i = 0; i < RECHECK_ROUNDS; i++) {
+					if (settled || !context.isCurrent() || context.signal.aborted) return false;
+					if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
+					if (i < 1) try {
+						await sleep(stepMs, context.signal);
+					} catch {
+						return false;
+					}
+				}
+				if (settled || !context.isCurrent() || context.signal.aborted) return false;
+				return findVisibleZhihuishuCaptchaDialog(doc) !== null;
+			};
 			const onPause = async () => {
 				if (settled || !context.isCurrent()) return finish(true);
 				if (findVisibleZhihuishuCaptchaDialog(doc) || isWaitingForCaptcha) {
@@ -30352,11 +32561,14 @@ input:checked + .toggle-slider:before {
 					} catch {
 						return finish(true);
 					}
-					if (settled || !context.isCurrent()) return finish(true);
-					if (findVisibleZhihuishuCaptchaDialog(doc) || isWaitingForCaptcha) {
+					if (settled || !context.isCurrent() || context.signal.aborted) return finish(true);
+					const captchaDetected = await recheckBeforeResume();
+					if (settled || !context.isCurrent() || context.signal.aborted) return finish(true);
+					if (captchaDetected) {
 						enterCaptchaWait();
 						return;
 					}
+					if (isWaitingForCaptcha) return;
 					if (isHandlingFinish || isCurrentVideoFinished() || !videoElement || !videoElement.paused || findVisiblePopupTestDialog(doc) || isSolvingPopup) return;
 					dismissZhihuishuTipDialog(doc);
 					try {
@@ -30411,12 +32623,15 @@ input:checked + .toggle-slider:before {
 						}
 					}
 					if (isSolvingPopup) return;
-					if (findVisibleZhihuishuCaptchaDialog(doc)) {
+					if (checkCaptchaWaitTimeout()) return;
+					const captchaDialog = findVisibleZhihuishuCaptchaDialog(doc);
+					if (captchaDialog) {
+						if (!isWaitingForCaptcha) recordCaptchaDiagnostic(captchaDialog);
 						enterCaptchaWait();
 						return;
 					}
 					if (isWaitingForCaptcha) {
-						await exitCaptchaWait();
+						if (isCaptchaReallyGone()) await exitCaptchaWait();
 						return;
 					}
 					dismissZhihuishuTipDialog(doc);
@@ -30761,6 +32976,15 @@ input:checked + .toggle-slider:before {
 				store.setActionMode("course");
 				if (this.isCoursePausedByUser) return;
 				if (isZhihuishuAutoStopped()) return;
+				if (isZhihuishuCaptchaWaitTimedOut()) {
+					if (findVisibleZhihuishuCaptchaDialog(document)) {
+						if (store.isCourseRunning) store.setCourseRunning(false);
+						return;
+					}
+					clearZhihuishuAutoStop();
+					store.setCourseRunning(true);
+					store.addLog("检测到安全验证已关闭，刷课已自动恢复", "success");
+				}
 				clearStaleExamResumeIfSafe();
 				if (Date.now() < getZhihuishuSwitchCooldownUntil(document)) return;
 				const completedKey = getLastCompletedZhihuishuLessonKey();
@@ -30870,6 +33094,7 @@ input:checked + .toggle-slider:before {
 			}
 		}
 	};
+	var shadowHookOk = installShadowRootCapture();
 	var init = () => {
 		installClickTrustProbe(document);
 		if (window.top !== window.self) return;
@@ -30882,6 +33107,8 @@ input:checked + .toggle-slider:before {
 				const panel = document.createElement("kasa-helper-panel");
 				document.body.appendChild(panel);
 				store.addLog("面板已就绪", "info");
+				if (shadowHookOk) store.addLog("已启用 closed shadow root 捕获（用于易盾类验证码取图）", "info");
+				else store.addLog("未能安装 shadow root 捕获钩子，若遇易盾类验证码将无法自动取图（请手动完成验证）", "warning");
 				replayZhihuishuFlightRecorderIfRedirected(document);
 			}
 		};

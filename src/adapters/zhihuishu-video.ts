@@ -15,14 +15,26 @@ import {
   isRealBrowserDom
 } from '../core/human-input';
 import { awaitSideEffectSlot, resetPacingState } from '../core/pacing';
+import { getAllNestedIframes } from '../core/iframe';
+import { findCaptchaFrameInDocument, getCapturedShadowRoots } from '../core/shadow-capture';
 import { scheduleLowestQualitySwitch } from '../core/video-quality';
 import { IframeContext, Question } from '../types';
 import { queryAiAnswer } from './ai-solver/client';
+import {
+  collectCaptchaText,
+  describeCaptchaSolveFailure,
+  extractCaptchaInstruction,
+  inferCaptchaKindFromFrameSrc,
+  isClickStyleCaptchaInstruction,
+  isCrossOriginCaptchaFrame,
+  solveClickCaptcha
+} from './captcha-solver';
 import {
   ParsedOptionItem,
   cleanQuestionTitle,
   detectQuestionType,
   isElementOrAncestorHidden,
+  isElementOrAncestorHiddenStrict,
   matchFallbackAnswer,
   normalizeText,
   selectBestOptions
@@ -44,12 +56,33 @@ const MAX_CONSECUTIVE_SWITCH_FAILURES = 2;
 /** 因反复切集失败而自动停止刷课 */
 let autoStoppedBySwitchFailures = false;
 
+/**
+ * 因长时间停在安全验证页而自动停课。
+ *
+ * 必须在模块级持久化：单靠 store.setCourseRunning(false) 只能改变面板显示，
+ * 调度器下一次心跳仍会重新拉起播放任务，于是"停课"变成 2 秒后又开始刷，
+ * 进度条反复在"等待安全验证 / 安全验证超时"之间横跳。
+ */
+let captchaWaitTimedOut = false;
+
 /** 是否因切集失败而自动停止（供调度器查询） */
 export const isZhihuishuAutoStopped = (): boolean => autoStoppedBySwitchFailures;
+
+/** 是否因安全验证等待超时而自动停课（供调度器查询） */
+export const isZhihuishuCaptchaWaitTimedOut = (): boolean => captchaWaitTimedOut;
+
+/** 仅供单测：置位/清除"等待超时"锁，用于验证自动解锁行为 */
+export const markCaptchaTimeoutForTest = (): void => {
+  captchaWaitTimedOut = true;
+};
+export const clearCaptchaTimeoutForTest = (): void => {
+  captchaWaitTimedOut = false;
+};
 
 /** 用户重新开始刷课时清除自停状态 */
 export const clearZhihuishuAutoStop = (): void => {
   autoStoppedBySwitchFailures = false;
+  captchaWaitTimedOut = false;
   consecutiveSwitchFailures = 0;
   attemptedSwitchLessonKeys.clear();
 };
@@ -1141,22 +1174,193 @@ const getPopupDialogSignature = (dialog: HTMLElement, doc: Document): string => 
 };
 
 /**
- * Detects visible Zhihuishu human-verification / security CAPTCHA modals (never interacts with or bypasses them)
+ * "仅命中外壳"提示的去重器。
+ * 检测器每轮询都走这条分支，无条件写日志会把面板刷满。
+ */
+let shellFallbackLoggedAt = 0;
+const logShellFallbackOnce = (): void => {
+  const now = Date.now();
+  // 5 分钟内不重复
+  if (now - shellFallbackLoggedAt < 5 * 60 * 1000) return;
+  shellFallbackLoggedAt = now;
+  store.addLog(
+    '[安全验证] tier1 仅命中外壳（无可视尺寸），继续向上层/自定义容器查找',
+    'info'
+  );
+};
+
+/**
+ * 采集需要扫描安全验证弹窗的文档集合：当前文档 + 同源子 frame。
+ *
+ * 背景：极验 / 易盾一类的验证弹窗有时渲染在独立 iframe 里，只扫顶层 document
+ * 会完全看不见。这里复用 core/iframe 的递归实现，并对跨域 frame 做静默跳过。
+ */
+const collectCaptchaScanDocs = (doc: Document): Document[] => {
+  const docs: Document[] = [doc];
+  if (!doc) return docs;
+  try {
+    const root: any = (doc as any).documentElement;
+    if (!root || typeof root.querySelectorAll !== 'function') return docs;
+    const frames = getAllNestedIframes(root).slice(0, 8);
+    for (const frame of frames) {
+      try {
+        const inner = frame?.contentDocument;
+        if (inner && typeof (inner as any).querySelectorAll === 'function') {
+          docs.push(inner);
+        }
+      } catch {
+        // 跨域 frame 无法访问 contentDocument，跳过
+      }
+    }
+  } catch {
+    // 递归扫描失败时退化为只扫当前文档
+  }
+  return docs;
+};
+
+/**
+ * 安全验证弹窗的"存在"判定语料。
+ *
+ * 覆盖面按线上实际出现过的文案整理，避免只认个别措辞而在平台改字后整体失效：
+ *   - 标题类：请完成安全验证 / 行为验证 / 人机验证 / 安全校验
+ *   - 点选类：请点击侧向的大写C / 请依次点击颜色一样的立方体 / 点击图中…
+ *   - 滑块类：拖动滑块 / 滑动到最右 / 向右拖动完成拼图
+ */
+const CAPTCHA_STRONG_TEXT_RE =
+  /请完成安全验证|完成安全验证|行为验证|人机验证|滑动拼图验证|安全校验|安全验证/;
+const CAPTCHA_INSTRUCTION_TEXT_RE =
+  /请点击|依次点击|点击图中|拖动滑块|滑动到最右|向右拖动|拖动下方滑块|请拖动|完成拼图/;
+const CAPTCHA_CLICK_TARGET_TEXT_RE =
+  /(?:大写|小写|字母|数字|汉字|文字|字符|图形|颜色一样|颜色相同|形状相同|侧向|倒置|旋转|正的|竖着|横着|相同的)/;
+/** 明确不属于安全验证的弹窗语料（随堂练习 / 弹题） */
+const NON_CAPTCHA_TEXT_RE =
+  /AI随堂练习|随堂练习|随堂测验|\[(?:单选|多选|判断)题?\]|提交作答/;
+
+const looksLikeCaptchaText = (txt: string): boolean => {
+  if (!txt) return false;
+  if (NON_CAPTCHA_TEXT_RE.test(txt)) return false;
+  if (CAPTCHA_STRONG_TEXT_RE.test(txt)) return true;
+  if (CAPTCHA_INSTRUCTION_TEXT_RE.test(txt) && CAPTCHA_CLICK_TARGET_TEXT_RE.test(txt)) return true;
+  return false;
+};
+
+/**
+ * Detects visible Zhihuishu human-verification / security CAPTCHA modals.
+ *
+ * 只做检测与定位，是否参与交互由调用方按 `store.config.captchaAutoSolve`
+ * 决定；本函数自身绝不点击、不提交、不改写验证结果。
  */
 export const findVisibleZhihuishuCaptchaDialog = (doc: Document): HTMLElement | null => {
+  if (!doc || typeof doc.querySelectorAll !== 'function') return null;
+
+  const scanDocs = collectCaptchaScanDocs(doc);
+  for (const scanDoc of scanDocs) {
+    const found = findCaptchaDialogInDoc(scanDoc);
+    if (found) return found;
+  }
+  return null;
+};
+
+const findCaptchaDialogInDoc = (doc: Document): HTMLElement | null => {
   if (!doc || typeof doc.querySelectorAll !== 'function') return null;
 
   const isNotHelper = (el: HTMLElement): boolean =>
     !(typeof el.closest === 'function' && el.closest('kasa-helper-panel, .kasa-card'));
 
-  const knownCaptchaSelectors =
-    '.yidun_modal, .yidun_popup, .geetest_panel, .geetest_box, .nc_wrapper, [class*="captcha-modal"], [class*="captchaModal"], [class*="safety-verify"], [class*="safetyVerify"], [class*="security-verify"], [class*="verify-dialog"], [class*="verifyDialog"]';
+  /**
+   * 用严格可见性判定：验证弹窗关闭时常留壳子（opacity:0 / 零尺寸 / aria-hidden），
+   * 用宽松判定会把这些壳子当成仍在显示，导致永久卡在等待态。
+   */
+  const isHidden = (el: HTMLElement): boolean => isElementOrAncestorHiddenStrict(el, doc);
+
+  /**
+   * 判断命中的元素是不是"没有实质内容的空壳"。
+   *
+   * 线上实拍事故：`<div id="captchaYidun"></div>` 宽 1238、**高 0**、无子节点、无文字。
+   * 它命中了 tier1 的 `[id*="captcha"]`，于是检测器**直接返回它**，
+   * 导致后续取图 `NO_DIALOG_RECT`（高 0）、取指令空串、取影子根也对不上，
+   * 整条自动处理链全部失效——而屏幕上真实可见的验证弹窗（约 500×400）
+   * 其实是页面上的另一个节点，从未被检查到。
+   *
+   * 判定口径：没有可视高度、没有子节点、也没有验证文案 → 视为空壳，继续找下一个。
+   */
+  const isContentlessShell = (el: HTMLElement): boolean => {
+    try {
+      const r = (el as any).getBoundingClientRect?.();
+      const hasArea = Boolean(r && r.width >= 32 && r.height >= 32);
+      // <iframe> 元素天然没有子 DOM 也没有 innerText，有可视面积即视为有效承载容器
+      if ((el.tagName || '').toUpperCase() === 'IFRAME') {
+        return !hasArea;
+      }
+      const childCount = el.children?.length ?? 0;
+      const txt = getNormalizedText(el);
+      if (hasArea && (childCount > 0 || txt.length > 0)) return false;
+      if (!hasArea) return true;
+      return childCount === 0 && txt.length === 0;
+    } catch {
+      return false;
+    }
+  };
+
+  const knownCaptchaSelectors = [
+    '.yidun_modal',
+    '.yidun_popup',
+    '.yidun_panel',
+    '.yidun_intelli-tips',
+    '.geetest_panel',
+    '.geetest_box',
+    '.geetest_holder',
+    '.geetest_widget',
+    '.nc_wrapper',
+    '.nc-container',
+    '.slide-verify',
+    '[id*="captcha" i]',
+    '[class*="captcha-modal"]',
+    '[class*="captchaModal"]',
+    '[class*="slide-verify"]',
+    '[class*="safety-verify"]',
+    '[class*="safetyVerify"]',
+    '[class*="security-verify"]',
+    '[class*="verify-dialog"]',
+    '[class*="verifyDialog"]',
+    '[class*="verify-box"]',
+    '[class*="verifyBox"]',
+    // 跨域验证 iframe：易盾（cstaticdun.126.net）/ 腾讯 / 阿里 / 极验都往里塞
+    'iframe[src*="cstaticdun"]',
+    'iframe[src*="yidun"]',
+    'iframe[src*="captcha"]',
+    'iframe[src*="necaptcha"]',
+    'iframe[src*="verify"]',
+    'iframe[src*="geetest"]',
+    'iframe[src*="aliyun"]'
+  ].join(', ');
+
   const knownCandidates = Array.from(doc.querySelectorAll<HTMLElement>(knownCaptchaSelectors));
+  // 优先选"有实质内容"的命中；空壳留作兜底候选
+  let shellFallback: HTMLElement | null = null;
   for (const el of knownCandidates) {
-    if (!isNotHelper(el) || isElementOrAncestorHidden(el, doc)) continue;
+    if (!isNotHelper(el) || isHidden(el)) continue;
     const txt = getNormalizedText(el);
-    if (/(?:AI随堂练习|随堂练习|随堂测验|\[(?:单选|多选|判断)题?\])/.test(txt)) continue;
+    if (NON_CAPTCHA_TEXT_RE.test(txt)) continue;
+    // 空壳（如 height=0 的 #captchaYidun）不能直接返回：
+    // 真实弹窗通常是页面上另一个有尺寸的节点，必须继续往下找。
+    if (isContentlessShell(el)) {
+      if (!shellFallback) shellFallback = el;
+      continue;
+    }
     return el;
+  }
+
+  /**
+   * 命中空壳后，先在全页找验证码 iframe。
+   *
+   * 线上实拍：`#captchaYidun` 内只有一个隐藏 input（易盾的 NECaptchaValidate
+   * 校验令牌占位符），真正的验证 UI 是易盾追加到 body 的跨域 iframe。
+   * 此时**只有 iframe 本身**是能取图、能算坐标的对象，必须优先返回它。
+   */
+  if (shellFallback) {
+    const frameHit = findCaptchaFrameInDocument(doc);
+    if (frameHit) return frameHit.el as HTMLElement;
   }
 
   const modalCandidates = Array.from(
@@ -1164,22 +1368,11 @@ export const findVisibleZhihuishuCaptchaDialog = (doc: Document): HTMLElement | 
       '.el-dialog, .el-dialog__wrapper, .el-overlay-dialog, .el-overlay, [role="dialog"], [class*="dialog"], [class*="modal"], [class*="popup"], [class*="verify"]'
     )
   ).filter((el) => {
-    if (!isNotHelper(el) || isElementOrAncestorHidden(el, doc)) return false;
+    if (!isNotHelper(el) || isHidden(el)) return false;
     const txt = getNormalizedText(el);
     if (!txt || txt.length > 300) return false;
-    if (/(?:AI随堂练习|随堂练习|随堂测验|\[(?:单选|多选|判断)题?\]|提交作答)/.test(txt)) {
-      return false;
-    }
-    if (/请完成安全验证|行为验证|人机验证|滑动拼图验证|安全校验/.test(txt)) {
-      return true;
-    }
-    if (/安全验证/.test(txt) && /(?:点击|拖动|滑动|拼图|验证码|立方体|验证|刷新)/.test(txt)) {
-      return true;
-    }
-    if (/请点击.*(?:大写|小写|汉字|字母|图形|颜色一样|依次点击)/.test(txt)) {
-      return true;
-    }
-    return false;
+    if (NON_CAPTCHA_TEXT_RE.test(txt)) return false;
+    return looksLikeCaptchaText(txt);
   });
 
   if (modalCandidates.length > 0) {
@@ -1189,6 +1382,13 @@ export const findVisibleZhihuishuCaptchaDialog = (doc: Document): HTMLElement | 
     );
     return innermost || modalCandidates[0];
   }
+  if (shellFallback) {
+    // 有尺寸的空壳都找不到时，说明只命中了 height=0 的外壳。
+    // 这里不要早退，继续走 tier3：真实弹窗可能是无 dialog 类名的自定义容器。
+    // 该提示只打一次——检测器每轮询都会走到这里，无条件写日志会刷满面板
+    // （线上实拍：同一毫秒刷了 3 条）。
+    logShellFallbackOnce();
+  }
 
   // Tier 3 fallback: custom mask/overlay/box/div classes without "dialog/modal/popup/verify" in class name
   const genericCaptchaCandidates = Array.from(
@@ -1196,16 +1396,27 @@ export const findVisibleZhihuishuCaptchaDialog = (doc: Document): HTMLElement | 
       '[class*="mask"], [class*="overlay"], [class*="box"], [class*="wrap"], [class*="card"], [class*="panel"], [class*="captcha"], [class*="check"], div'
     )
   ).filter((el) => {
-    if (!isNotHelper(el) || isElementOrAncestorHidden(el, doc)) return false;
+    if (!isNotHelper(el) || isHidden(el)) return false;
     const txt = getNormalizedText(el);
     if (txt.length < 4 || txt.length > 220) return false;
-    if (/(?:AI随堂练习|随堂练习|随堂测验|\[(?:单选|多选|判断)题?\]|提交作答)/.test(txt)) {
-      return false;
-    }
-    return /请完成安全验证|行为验证|人机验证|滑动拼图验证|请点击.*(?:立方体|颜色一样|依次点击)/.test(txt);
+    if (NON_CAPTCHA_TEXT_RE.test(txt)) return false;
+    return looksLikeCaptchaText(txt);
   });
 
-  if (genericCaptchaCandidates.length === 0) return null;
+  if (genericCaptchaCandidates.length === 0) {
+    // 关键：这里**绝不能**返回 shellFallback。
+    //
+    // 易盾的 `#captchaYidun`（宽 1238、高 0、无文字）是永久常驻的校验令牌容器：
+    // 用户手动完成验证后，真正的 popup 被移除，但这个空壳依然留在 DOM 里。
+    // 一旦把它当作"仍然存在验证弹窗"返回，会引出连锁故障：
+    //   isCaptchaReallyGone() 恒为 false → 永不 exitCaptchaWait
+    //   → 状态永远卡在「等待安全验证」→ 用户被迫"暂停→开始"才能继续
+    //   （这正是线上反复反馈的那个问题，根因就在这里。）
+    //
+    // 空壳的存在只能作为"可能有验证"的**线索**（用于去全页找 iframe），
+    // 不能作为"验证仍在显示"的**证据**；证据必须有可视尺寸或验证文案。
+    return null;
+  }
   const innermostGeneric = genericCaptchaCandidates.find(
     (node, i, arr) =>
       !arr.some((other, j) => i !== j && typeof node.contains === 'function' && node.contains(other))
@@ -1213,7 +1424,11 @@ export const findVisibleZhihuishuCaptchaDialog = (doc: Document): HTMLElement | 
   return innermostGeneric || genericCaptchaCandidates[0];
 };
 
-const notifyUserCaptchaRequired = (lessonTitle: string): void => {
+/**
+ * 弹出安全验证时提醒用户（桌面通知 + 可选提示音）。
+ * 导出仅为单测覆盖"无用户手势时不得 start()"这一契约。
+ */
+export const notifyUserCaptchaRequired = (lessonTitle: string): void => {
   const title = '智慧树安全验证提醒';
   const body = `【${lessonTitle || '智慧树视频课程'}】弹出“请完成安全验证”，挂机已自动暂停，请手动完成验证！`;
   try {
@@ -1232,6 +1447,16 @@ const notifyUserCaptchaRequired = (lessonTitle: string): void => {
     const AudioCtx = (globalThis as any).AudioContext || (globalThis as any).webkitAudioContext;
     if (typeof AudioCtx === 'function') {
       const ctx = new AudioCtx();
+      // 浏览器自动播放策略：没有用户手势时 AudioContext 处于 suspended，
+      // 直接 start() 会刷出 "The AudioContext was not allowed to start" 警告。
+      // 挂机场景本来就常在无手势状态，所以先看状态，非 running 就跳过（通知已经发过了，
+      // 声音只是锦上添花，不值得为此污染控制台）。
+      if (ctx.state !== 'running') {
+        try {
+          void ctx.close?.();
+        } catch {}
+        return;
+      }
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = 'sine';
@@ -2456,8 +2681,21 @@ export const playZhihuishuVideoTask = async (
     let isHandlingFinish = false;
     let isRecoveringPause = false;
     let isWaitingForCaptcha = false;
+    let isExitingCaptchaWait = false;
     let captchaTitleTimer: ReturnType<typeof setInterval> | null = null;
     let savedDocTitle: string | null = null;
+    /** 进入等待安全验证的时间戳（0 表示未进入） */
+    let captchaWaitStartedAt = 0;
+    /** 等待期间已连续观察不到弹窗的轮询次数，用于"确认解除"而不是一见消失就抢播 */
+    let captchaGoneStrikes = 0;
+    /** 解除验证后恢复播放的连续失败次数，超限停止自动恢复 */
+    let captchaResumeFailures = 0;
+    /** 已做过一次"自动点选"尝试的验证签名，避免同一验证反复小额消耗模型额度 */
+    let captchaAutoSolveSig = '';
+    /** 是否已写过一次验证弹窗的 DOM 指纹诊断（每种弹窗只写一次） */
+    let captchaDiagnosticSig = '';
+    /** 最近一次观察到遮罩类 DOM 变更的时间 */
+    let maskMutationAt = 0;
     let startedActiveEl: HTMLElement | null = null;
     let startedIconFingerprint = '';
     /** 本节开始信任目录标记的时间基准，用于避免切集瞬间旧高亮残留误判，又不拖慢已看 95% 补播的提前切集 */
@@ -2481,9 +2719,148 @@ export const playZhihuishuVideoTask = async (
       }
     };
 
+    /** 生成一份验证弹窗的 DOM 指纹，用于"同一种弹窗只诊断一次 / 只自动试一次" */
+    const getCaptchaSignature = (dialog: HTMLElement): string => {
+      const cls = getElementClassString(dialog).trim().slice(0, 60);
+      const txt = getNormalizedText(dialog).slice(0, 80);
+      return `${cls}::${txt}`;
+    };
+
+    /**
+     * 首次遇到某种验证弹窗时写一条结构指纹日志。
+     *
+     * 现实问题：风控验证弹窗的类名/结构各版本差异很大，光靠截图沟通无法定位。
+     * 这里把 outerHTML（截断）、尺寸与关键样式记进日志，用户截图日志即可复现问题。
+     */
+    const recordCaptchaDiagnostic = (dialog: HTMLElement): void => {
+      try {
+        const sig = getCaptchaSignature(dialog);
+        if (!sig || sig === captchaDiagnosticSig) return;
+        captchaDiagnosticSig = sig;
+        const html = String((dialog as any).outerHTML || '').replace(/\s+/g, ' ').slice(0, 800);
+        let rectDesc = 'n/a';
+        try {
+          const r = (dialog as any).getBoundingClientRect?.();
+          if (r) {
+            rectDesc = `${Math.round(r.width)}x${Math.round(r.height)}@(${Math.round(r.left)},${Math.round(r.top)})`;
+          }
+        } catch {}
+        let styleDesc = 'n/a';
+        try {
+          const win: any = (doc as any)?.defaultView;
+          const cs = win?.getComputedStyle?.(dialog);
+          if (cs) {
+            styleDesc = `display=${cs.display} visibility=${cs.visibility} opacity=${cs.opacity}`;
+          }
+        } catch {}
+        store.addLog(
+          `[安全验证指纹] 尺寸=${rectDesc} 样式=${styleDesc} 文本长度=${getNormalizedText(dialog).length} ` +
+            `shadowRoot=${(dialog as any).shadowRoot ? 'open' : 'none'} 捕获影子根数=${getCapturedShadowRoots().length}`,
+          'info'
+        );
+        store.addLog(`[安全验证DOM] ${html || '(元素 outerHTML 为空——内容极可能在 closed shadow root 内)'}`, 'info');
+      } catch {
+        // 诊断失败不影响主流程
+      }
+    };
+
+    /**
+     * 尝试自动完成点选式验证（仅在 store.config.captchaAutoSolve 为真时）。
+     * 返回 true 表示"这次的验证已经处理过"，调用方不必再提示人工。
+     */
+    const tryAutoSolveCaptcha = async (dialog: HTMLElement): Promise<boolean> => {
+      if (!store.config.captchaAutoSolve) return false;
+      const sig = getCaptchaSignature(dialog);
+      if (sig && sig === captchaAutoSolveSig) return false;
+      // 关键：命中的元素常常只是弹窗外壳，它自己的 innerText 是空的。
+      // 必须用 collectCaptchaText 向上找带"请点击…"语料的真实文本节点，
+      // 否则指令恒为空 → 被判成"不是点选图形类" → 自动处理永远不触发。
+      const dialogText = collectCaptchaText(dialog);
+      let instruction = extractCaptchaInstruction(dialogText);
+
+      // 跨域 iframe 场景：指令文字在另一个域里，页面 JS 永远读不到。
+      // 这时不要把验证图浪费掉——直接交给视觉模型同时读指令 + 定位目标。
+      const crossOriginFrame = isCrossOriginCaptchaFrame(dialog);
+
+      // 但必须先按 iframe 的 src 排除滑块模板：
+      // 腾讯防水墙的 drag_ele.html 是滑块，混进点选流程只会白点一次。
+      if (crossOriginFrame) {
+        const frameSrc = String((dialog as any)?.src || '');
+        const frameKind = inferCaptchaKindFromFrameSrc(frameSrc);
+        if (frameKind === 'slider') {
+          store.addLog(
+            `该验证是滑块类（iframe=${frameSrc.slice(0, 60)}），不做自动处理，请人工完成`,
+            'warning'
+          );
+          return false;
+        }
+      }
+
+      if (!isClickStyleCaptchaInstruction(instruction) && crossOriginFrame) {
+        instruction = '请按图中提示点击正确的目标（提示文字请在图片中自行识别）';
+        store.addLog(
+          '验证容器是跨域 iframe，无法读取指令文字，改为让视觉模型从截图里同时识别提示与目标',
+          'info'
+        );
+      }
+
+      if (!isClickStyleCaptchaInstruction(instruction)) {
+        store.addLog(
+          `检测到的验证不是点选图形类（指令="${instruction.slice(0, 40)}" 文本长度=${dialogText.length}），` +
+            `不做自动处理，请人工完成`,
+          'warning'
+        );
+        return false;
+      }
+      captchaAutoSolveSig = sig;
+      recordZhihuishuFlightEvent('尝试自动完成点选验证', instruction, doc);
+      store.addLog(`已开启点选验证自动处理，正在识别目标：${instruction}`, 'info');
+      const res = await solveClickCaptcha(
+        dialog,
+        doc,
+        instruction,
+        () => Boolean(findVisibleZhihuishuCaptchaDialog(doc)),
+        context.signal
+      );
+      if (res.ok) {
+        recordZhihuishuFlightEvent('安全验证自动通过', res.detail || '', doc);
+        store.addLog(`安全验证已自动通过：${res.detail || ''}`, 'success');
+        return true;
+      }
+      recordZhihuishuFlightEvent(
+        '安全验证自动处理失败',
+        `${res.reason || '未知'}${res.detail ? ` | ${res.detail}` : ''}`,
+        doc
+      );
+      // 失败原因必须可行动：区分"模型拒绝执行"与"模型看懂了但没给坐标"，
+      // 否则用户只能反复试，不知道是该换模型还是该继续调提示词。
+      const advice = describeCaptchaSolveFailure(res.reason, res.detail);
+      store.addLog(
+        `点选验证自动处理失败（${res.reason || '未知'}）：${advice}，已停止重试，请手动完成验证`,
+        'error'
+      );
+      return false;
+    };
+
     const enterCaptchaWait = () => {
       if (isWaitingForCaptcha) return;
+      // 已经因等待超时停过课：不再重新进入等待态，否则每个轮询周期都会
+      // 把进度改回"等待安全验证"，面板上表现为状态来回横跳。
+      //
+      // 但这不等于"永久锁死"：用户手动把验证做完后，弹窗消失，
+      // 轮询必须能自行恢复播放（否则用户被迫"暂停→开始"才能继续，体验极差）。
+      // 因此超时后仍允许在这一个条件下重新进入等待态：此前已超时、但当前又看不到弹窗。
+      if (captchaWaitTimedOut) {
+        const stillVisible = Boolean(findVisibleZhihuishuCaptchaDialog(doc));
+        if (stillVisible) return;
+        // 弹窗已消失 → 说明用户可能已完成验证，解除超时锁并放行本次等待
+        captchaWaitTimedOut = false;
+        captchaGoneStrikes = 0;
+      }
       isWaitingForCaptcha = true;
+      captchaWaitStartedAt = Date.now();
+      captchaGoneStrikes = 0;
+      captchaResumeFailures = 0;
       const lessonTitle = getLessonTitle();
       recordZhihuishuFlightEvent('检测到安全验证弹窗', lessonTitle, doc);
       store.updateProgress({
@@ -2515,34 +2892,163 @@ export const playZhihuishuVideoTask = async (
         }
       } catch {}
       notifyUserCaptchaRequired(lessonTitle);
+
+      // 打开自动点选开关时，先尝试一次自动处理；失败即保持等待状态等人工
+      const dialog = findVisibleZhihuishuCaptchaDialog(doc);
+      if (dialog) {
+        recordCaptchaDiagnostic(dialog);
+        if (store.config.captchaAutoSolve) {
+          void tryAutoSolveCaptcha(dialog).then((solved) => {
+            if (solved && isWaitingForCaptcha && !settled && context.isCurrent()) {
+              // 自动通过后仍走统一的"确认解除"流程，避免立刻抢播
+              captchaGoneStrikes = 0;
+            }
+          });
+        }
+      }
+    };
+
+    /**
+     * 判断"验证是否真的结束了"。
+     *
+     * 事故背景：只看弹窗消失就恢复，会在三种情况下误判——
+     *   ① 用户点了验证码上的刷新图标（弹窗瞬时重建）；
+     *   ② 验证超时被平台自行关闭，但账号仍处于风控观察期；
+     *   ③ 关闭时只留壳子（opacity:0 / 零尺寸），宽松判定读成"还在"→ 永远卡住。
+     * 因此要求：连续 2 个轮询周期都不再检测到弹窗、页面仍是本课程的视频页。
+     */
+    const isCaptchaReallyGone = (): boolean => {
+      if (findVisibleZhihuishuCaptchaDialog(doc)) {
+        captchaGoneStrikes = 0;
+        return false;
+      }
+      captchaGoneStrikes += 1;
+      return captchaGoneStrikes >= 2;
+    };
+
+    /** 等待超时兜底：不无限期停在等待态，超时即停课并告警 */
+    const checkCaptchaWaitTimeout = (): boolean => {
+      if (!isWaitingForCaptcha || !captchaWaitStartedAt) return false;
+      // 下限只防"0/负数把窗口压成 0"，面板侧最小可填 1 分钟
+      const limit = Math.max(500, Number(store.config.captchaWaitGiveUpMs) || 10 * 60 * 1000);
+      const waited = Date.now() - captchaWaitStartedAt;
+      if (waited < limit) {
+        // 每 3 分钟重发一次提醒，避免用户离开后彻底错过
+        const remindEvery = 3 * 60 * 1000;
+        if (waited >= remindEvery && Math.floor(waited / remindEvery) > Math.floor((waited - 2000) / remindEvery)) {
+          notifyUserCaptchaRequired(getLessonTitle());
+        }
+        return false;
+      }
+      isWaitingForCaptcha = false;
+      captchaWaitTimedOut = true;
+      restoreCaptchaTitle();
+      const mins = Math.round(waited / 60000);
+      recordZhihuishuFlightEvent('安全验证等待超时', `${mins} 分钟未完成`, doc);
+      store.updateProgress({
+        title: getLessonTitle(),
+        status: 'paused',
+        currentTime: '安全验证超时'
+      });
+      store.setCourseRunning(false);
+      store.addLog(
+        `等待安全验证已超过 ${mins} 分钟仍未通过，已自动停止刷课以免长时间停在验证页被平台判定异常。` +
+          `请手动完成验证后点击【开始刷课】继续。`,
+        'error'
+      );
+      // 必须结束当前播放任务以释放调度器运行锁，避免用户手动完成验证后调度器跳过重拉起
+      finish(true);
+      return true;
     };
 
     const exitCaptchaWait = async () => {
-      if (!isWaitingForCaptcha) return;
-      isWaitingForCaptcha = false;
-      restoreCaptchaTitle();
-      recordZhihuishuFlightEvent('安全验证弹窗已关闭', getLessonTitle(), doc);
-      store.addLog('安全验证弹窗已关闭，正在自动恢复 1.0x 原速播放...', 'success');
-
-      if (
-        !settled &&
-        !isHandlingFinish &&
-        context.isCurrent() &&
-        !context.signal.aborted &&
-        videoElement &&
-        videoElement.paused &&
-        !isCurrentVideoFinished()
-      ) {
-        try {
-          videoElement.playbackRate = 1.0;
-          videoElement.muted = true;
-          await videoElement.play();
-          if (!settled) {
-            store.updateProgress({ status: 'playing' });
-          }
-        } catch (err) {
-          store.addLog(`安全验证通过后恢复播放失败，将在下次轮询重试: ${String(err)}`, 'warning');
+      if (!isWaitingForCaptcha || isExitingCaptchaWait) return;
+      isExitingCaptchaWait = true;
+      try {
+        restoreCaptchaTitle();
+        if (captchaResumeFailures === 0) {
+          recordZhihuishuFlightEvent('安全验证弹窗已关闭', getLessonTitle(), doc);
+          store.addLog('安全验证弹窗已确认关闭，正在自动恢复 1.0x 原速播放...', 'success');
         }
+
+        // 必须把 currentTime 从"等待安全验证"改回真实播放时间。
+        // 事故背景：原来只把 status 置为 playing，currentTime 仍是旧值，
+        // 面板上看起来永远停在"等待安全验证 / 00:00"，用户以为脚本没恢复
+        // （线上反馈"被迫暂停→开始"的一部分观感就来自这里）。
+        // 注：这里不用 formatTime()，它在本函数之后才定义——避免任何声明顺序依赖。
+        const fmt = (secs: number): string => {
+          if (!secs || isNaN(secs)) return '00:00';
+          const m = Math.floor(secs / 60).toString().padStart(2, '0');
+          const s = Math.floor(secs % 60).toString().padStart(2, '0');
+          return `${m}:${s}`;
+        };
+        const resumeClock = () => {
+          try {
+            const cur = videoElement?.currentTime || 0;
+            const dur = videoElement?.duration || 0;
+            store.updateProgress({
+              title: getLessonTitle(),
+              currentTime: fmt(cur),
+              duration: fmt(dur)
+            });
+          } catch {}
+        };
+
+        if (
+          !settled &&
+          !isHandlingFinish &&
+          context.isCurrent() &&
+          !context.signal.aborted &&
+          videoElement &&
+          videoElement.paused &&
+          !isCurrentVideoFinished()
+        ) {
+          try {
+            videoElement.playbackRate = 1.0;
+            videoElement.muted = true;
+            await videoElement.play();
+            isWaitingForCaptcha = false;
+            captchaGoneStrikes = 0;
+            captchaWaitStartedAt = 0;
+            captchaResumeFailures = 0;
+            if (!settled) {
+              store.updateProgress({ status: 'playing' });
+              resumeClock();
+            }
+          } catch (err) {
+            captchaResumeFailures += 1;
+            if (captchaResumeFailures >= 3) {
+              isWaitingForCaptcha = false;
+              captchaGoneStrikes = 0;
+              captchaWaitStartedAt = 0;
+              store.setCourseRunning(false);
+              store.updateProgress({ status: 'paused', currentTime: '恢复播放失败' });
+              recordZhihuishuFlightEvent('验证后恢复播放连续失败', String(err), doc);
+              store.addLog(
+                `安全验证通过后连续 ${captchaResumeFailures} 次恢复播放失败，已停止自动恢复以免反复 play() 触发风控。` +
+                  `请手动点击播放器继续播放: ${String(err)}`,
+                'error'
+              );
+              finish(true);
+            } else {
+              // 保留等待态以便下一次轮询真正执行重试；清零 captchaWaitStartedAt 避免重试期误判超时
+              captchaWaitStartedAt = 0;
+              captchaGoneStrikes = 1;
+              store.addLog(`安全验证通过后恢复播放失败，将在下次轮询重试: ${String(err)}`, 'warning');
+            }
+          }
+        } else {
+          isWaitingForCaptcha = false;
+          captchaGoneStrikes = 0;
+          captchaWaitStartedAt = 0;
+          captchaResumeFailures = 0;
+          if (!settled) {
+            // 视频并未被暂停（或已播完）时也要把进度条复原，否则状态栏一直停在"等待安全验证"
+            resumeClock();
+          }
+        }
+      } finally {
+        isExitingCaptchaWait = false;
       }
     };
 
@@ -2724,6 +3230,66 @@ export const playZhihuishuVideoTask = async (
       hostWin?.addEventListener?.('beforeunload', onPageUnload);
       hostWin?.addEventListener?.('pagehide', onPageUnload);
     } catch {}
+
+    /**
+     * 遮罩层变更监听。
+     *
+     * 风控弹窗是在 pagehide 之前异步插入 DOM 的，pause 事件往往先到；
+     * 只靠 2 秒轮询会把"弹窗刚冒头"的窗口错过。这里监听新增节点与
+     * class/style 变化，命中遮罩类特征时打一个时间戳，供 onPause 的
+     * 恢复前复检决定是否进入观察窗。
+     */
+    let maskObserver: any = null;
+    const MASK_NODE_RE =
+      /mask|overlay|dialog|modal|popup|verify|captcha|yidun|geetest|nc_|slide/i;
+    const CAPTCHA_NODE_HINT_RE = /verify|captcha|yidun|geetest|nc_/i;
+    const looksLikeMaskNode = (node: any): boolean => {
+      if (!node || node.nodeType !== 1) return false;
+      const el = node as HTMLElement;
+      if (typeof el.closest === 'function' && el.closest('kasa-helper-panel, .kasa-card')) return false;
+      const cls = getElementClassString(el);
+      const id = String((el as any).id || '');
+      if (
+        typeof el.closest === 'function' &&
+        el.closest('.video-js, .vjs-control-bar, .vjs-loading-spinner') &&
+        !CAPTCHA_NODE_HINT_RE.test(cls) &&
+        !CAPTCHA_NODE_HINT_RE.test(id)
+      ) {
+        return false;
+      }
+      return MASK_NODE_RE.test(cls) || MASK_NODE_RE.test(id);
+    };
+    try {
+      const ObserverCtor: any = hostWin?.MutationObserver;
+      if (ObserverCtor && doc?.documentElement) {
+        maskObserver = new ObserverCtor((records: any[]) => {
+          for (const rec of records) {
+            if (settled) break;
+            if (rec.type === 'childList') {
+              const added = rec.addedNodes ? Array.from(rec.addedNodes as any[]) : [];
+              if (added.some(looksLikeMaskNode)) {
+                maskMutationAt = Date.now();
+                break;
+              }
+            } else if (rec.type === 'attributes') {
+              if (looksLikeMaskNode(rec.target)) {
+                maskMutationAt = Date.now();
+                break;
+              }
+            }
+          }
+        });
+        maskObserver.observe(doc.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class', 'style']
+        });
+      }
+    } catch {
+      // 观察器不可用时退化为纯轮询检测
+    }
+
     recordZhihuishuFlightEvent('初始化智慧树视频挂机', getLessonTitle(), doc);
 
     const cleanup = () => {
@@ -2735,6 +3301,10 @@ export const playZhihuishuVideoTask = async (
       restoreCaptchaTitle();
       detachVideoListeners(videoElement);
       context.signal.removeEventListener('abort', onAbort);
+      try {
+        maskObserver?.disconnect?.();
+      } catch {}
+      maskObserver = null;
       try {
         hostWin?.removeEventListener?.('beforeunload', onPageUnload);
         hostWin?.removeEventListener?.('pagehide', onPageUnload);
@@ -3075,6 +3645,65 @@ export const playZhihuishuVideoTask = async (
       finish();
     };
 
+    /**
+     * pause 事件的"快速复检"。
+     *
+     * 事故背景（本次线上现象）：先收到 pause、2 秒后才检测到验证弹窗——
+     * 因为弹窗的 DOM 渲染落后于 pause 事件，而检测只在 2 秒轮询里做，
+     * 于是恢复分支先跑了一次 play()，随后才进入等待态。若此时风控已在
+     * 记分，这次抢播就是"验证未通过却继续播放"。
+     * 做法：pause 后不是"等一次 jitter 就 play"，而是在 play 之前做两次
+     * 间隔 350ms 的复检；并且在真实浏览器里若 3 秒内出现过遮罩类 DOM 变更，
+     * 延长为 8 秒纯观察窗（只观察，不做任何点击）。
+     */
+    const RECHECK_STEP_MS = 350;
+    const RECHECK_ROUNDS = 2;
+    const MASK_OBSERVE_WINDOW_MS = 8000;
+
+    const hasRecentMaskMutation = (): boolean =>
+      maskMutationAt > 0 && Date.now() - maskMutationAt <= 3000;
+
+    /** 返回 true 表示"暂停其实是验证/遮罩导致的"，不应自动恢复；若任务已中止则返回 false */
+    const recheckBeforeResume = async (): Promise<boolean> => {
+      if (settled || !context.isCurrent() || context.signal.aborted) return false;
+      if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
+
+      // 观察到遮罩类变更 → 给平台 8 秒把弹窗渲染出来，期间只观察
+      if (hasRecentMaskMutation() && isRealBrowserDom(doc)) {
+        store.addLog('检测到页面刚出现遮挡层，暂停自动恢复，先观察 8 秒等待验证弹窗渲染', 'warning');
+        const observeUntil = Date.now() + MASK_OBSERVE_WINDOW_MS;
+        while (Date.now() < observeUntil) {
+          if (settled || !context.isCurrent() || context.signal.aborted) return false;
+          if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
+          try {
+            await sleep(RECHECK_STEP_MS, context.signal);
+          } catch {
+            return false;
+          }
+        }
+        if (settled || !context.isCurrent() || context.signal.aborted) return false;
+        return findVisibleZhihuishuCaptchaDialog(doc) !== null;
+      }
+
+      // 复检必须是多轮的：弹窗渲染可能就落在单次检查之后的几十毫秒里。
+      // 真实浏览器用 350ms 步长；单测 mock 环境没有"异步渲染"这回事（检测是同步的），
+      // 因此步长取 0——轮数保持一致以覆盖防护逻辑，但不会额外拖慢既有用例的时序契约。
+      const stepMs = isRealBrowserDom(doc) ? RECHECK_STEP_MS : 0;
+      for (let i = 0; i < RECHECK_ROUNDS; i++) {
+        if (settled || !context.isCurrent() || context.signal.aborted) return false;
+        if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
+        if (i < RECHECK_ROUNDS - 1) {
+          try {
+            await sleep(stepMs, context.signal);
+          } catch {
+            return false;
+          }
+        }
+      }
+      if (settled || !context.isCurrent() || context.signal.aborted) return false;
+      return findVisibleZhihuishuCaptchaDialog(doc) !== null;
+    };
+
     const onPause = async () => {
       if (settled || !context.isCurrent()) {
         return finish(true);
@@ -3107,14 +3736,20 @@ export const playZhihuishuVideoTask = async (
           return finish(true);
         }
 
-        if (settled || !context.isCurrent()) {
+        if (settled || !context.isCurrent() || context.signal.aborted) {
           return finish(true);
         }
 
-        if (findVisibleZhihuishuCaptchaDialog(doc) || isWaitingForCaptcha) {
+        // 复检：play() 之前的最后一道闸门，防止"验证弹窗尚未渲染"时抢播
+        const captchaDetected = await recheckBeforeResume();
+        if (settled || !context.isCurrent() || context.signal.aborted) {
+          return finish(true);
+        }
+        if (captchaDetected) {
           enterCaptchaWait();
           return;
         }
+        if (isWaitingForCaptcha) return;
 
         if (
           isHandlingFinish ||
@@ -3202,13 +3837,20 @@ export const playZhihuishuVideoTask = async (
 
         if (isSolvingPopup) return;
 
+        // 等待超时兜底必须放在最前面：验证弹窗只要一直不消失，
+        // 后面的分支永远 return，超时检查就永远轮不到。
+        if (checkCaptchaWaitTimeout()) return;
+
         const captchaDialog = findVisibleZhihuishuCaptchaDialog(doc);
         if (captchaDialog) {
+          if (!isWaitingForCaptcha) recordCaptchaDiagnostic(captchaDialog);
           enterCaptchaWait();
           return;
         }
         if (isWaitingForCaptcha) {
-          await exitCaptchaWait();
+          if (isCaptchaReallyGone()) {
+            await exitCaptchaWait();
+          }
           return;
         }
 
