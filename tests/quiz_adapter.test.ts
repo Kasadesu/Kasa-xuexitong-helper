@@ -113,6 +113,7 @@ import {
   getZhihuishuLessonKey,
   notifyUserCaptchaRequired,
   isZhihuishuCaptchaWaitTimedOut,
+  clearZhihuishuAutoStop,
   markCaptchaTimeoutForTest,
   clearCaptchaTimeoutForTest
 } from '../src/adapters/zhihuishu-video';
@@ -11950,6 +11951,259 @@ C 是温迪（风神巴巴托斯）
         store.config.captchaWaitGiveUpMs = prevWaitGiveUp;
         (globalThis as any).GM_notification = prevNotify;
         store.acknowledgeAllErrors();
+        clearZhihuishuCompletionSuppression();
+      }
+    });
+
+    it('25.19 安全验证状态机专项修复回归：超时释放任务锁、Abort 防误报与定时器零泄漏、恢复播放重试与3次熔断、可见 iframe 直接命中与播放器 loading 排除', async () => {
+      const prevDelayBase = store.config.randomDelayBase;
+      const prevDelayJitter = store.config.randomDelayJitter;
+      const prevCaptchaAutoSolve = store.config.captchaAutoSolve;
+      const prevWaitGiveUp = store.config.captchaWaitGiveUpMs;
+      const prevNotify = (globalThis as any).GM_notification;
+
+      try {
+        store.config.randomDelayBase = 0.05;
+        store.config.randomDelayJitter = 0;
+        store.config.captchaAutoSolve = false;
+        clearZhihuishuAutoStop();
+        clearZhihuishuCompletionSuppression();
+
+        // 1. Bug 4A: 可见 <iframe>（无子 DOM、无文本）不得被 isContentlessShell 误杀；零高度 iframe 仍应过滤
+        const visibleCaptchaIframe: any = {
+          tagName: 'IFRAME',
+          src: 'https://cstaticdun.126.net/2.x/captcha.html',
+          className: '',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          getBoundingClientRect: () => ({ left: 100, top: 100, width: 380, height: 280 }),
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          closest: () => null,
+          contains: () => false
+        };
+        const zeroHeightIframe: any = {
+          ...visibleCaptchaIframe,
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 380, height: 0 })
+        };
+        const iframeDoc: any = {
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: () => null,
+          querySelectorAll: (sel: string) => {
+            const s = String(sel);
+            if (s === 'iframe') return [];
+            if (s.includes('cstaticdun') || s.includes('yidun')) {
+              return [zeroHeightIframe, visibleCaptchaIframe];
+            }
+            return [];
+          }
+        };
+        assert.equal(
+          findVisibleZhihuishuCaptchaDialog(iframeDoc),
+          visibleCaptchaIframe,
+          '有可视面积的 <iframe> 必须直接作为 tier1 命中，不得因 children=0/文本空被当成空壳'
+        );
+
+        // 2. Bug 1: checkCaptchaWaitTimeout 超时后必须自行 finish(true) 结束 Promise，释放调度器运行锁
+        store.config.captchaWaitGiveUpMs = 500;
+        store.setCourseRunning(true);
+        const timeoutPopup: any = {
+          tagName: 'DIV',
+          className: 'yidun_popup',
+          innerText: '请完成安全验证 请点击正向的大写A',
+          textContent: '请完成安全验证 请点击正向的大写A',
+          children: [],
+          parentElement: null,
+          getBoundingClientRect: () => ({ left: 200, top: 150, width: 400, height: 300 }),
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          closest: () => null,
+          contains: () => false
+        };
+        const timeoutVideo: any = {
+          duration: 300,
+          currentTime: 30,
+          ended: false,
+          paused: false,
+          muted: true,
+          playbackRate: 1,
+          isConnected: true,
+          play: async () => { timeoutVideo.paused = false; },
+          pause: () => { timeoutVideo.paused = true; },
+          addEventListener: () => {},
+          removeEventListener: () => {}
+        };
+        const timeoutDoc: any = {
+          title: '智慧树课程页',
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=901' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: (sel: string) => (String(sel).includes('video') ? timeoutVideo : null),
+          querySelectorAll: (sel: string) => {
+            const s = String(sel);
+            if (s === 'iframe') return [];
+            if (s.includes('yidun') || /dialog|modal|popup|verify/i.test(s)) return [timeoutPopup];
+            return [];
+          }
+        };
+        const timeoutCtrl = new AbortController();
+        let timeoutTaskResolved = false;
+        const timeoutTask = playZhihuishuVideoTask(
+          timeoutDoc,
+          { signal: timeoutCtrl.signal, isCurrent: () => !timeoutCtrl.signal.aborted },
+          { pollIntervalMs: 40 }
+        ).then(() => {
+          timeoutTaskResolved = true;
+        });
+
+        await new Promise((r) => setTimeout(r, 950));
+        assert.equal(timeoutTaskResolved, true, '等待安全验证超时后必须主动结束播放任务以释放调度器锁');
+        assert.equal(isZhihuishuCaptchaWaitTimedOut(), true);
+        assert.equal(store.isCourseRunning, false);
+        assert.equal(store.progress.currentTime, '安全验证超时');
+        timeoutCtrl.abort();
+        await timeoutTask;
+        clearZhihuishuAutoStop();
+
+        // 3. Bug 2: onPause 等待复检期间被 Abort 时，绝不得误触发 enterCaptchaWait 或弹出假安全验证通知
+        store.config.captchaWaitGiveUpMs = 10 * 60 * 1000;
+        let fakeNotifyCalls = 0;
+        (globalThis as any).GM_notification = () => {
+          fakeNotifyCalls++;
+        };
+        const abortListeners = new Map<string, Set<Function>>();
+        const abortVideo: any = {
+          duration: 240,
+          currentTime: 25,
+          ended: false,
+          paused: false,
+          muted: true,
+          playbackRate: 1,
+          isConnected: true,
+          play: async () => { abortVideo.paused = false; },
+          pause: () => { abortVideo.paused = true; },
+          addEventListener: (ev: string, fn: Function) => {
+            if (!abortListeners.has(ev)) abortListeners.set(ev, new Set());
+            abortListeners.get(ev)!.add(fn);
+          },
+          removeEventListener: (ev: string, fn: Function) => {
+            abortListeners.get(ev)?.delete(fn);
+          }
+        };
+        const abortDoc: any = {
+          title: '原始标题',
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=902' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: (sel: string) => (String(sel).includes('video') ? abortVideo : null),
+          querySelectorAll: () => []
+        };
+        const abortCtrl = new AbortController();
+        store.config.randomDelayBase = 0.08;
+        const abortTask = playZhihuishuVideoTask(
+          abortDoc,
+          { signal: abortCtrl.signal, isCurrent: () => !abortCtrl.signal.aborted },
+          { pollIntervalMs: 40 }
+        );
+        await new Promise((r) => setTimeout(r, 90));
+        abortVideo.paused = true;
+        for (const fn of abortListeners.get('pause') || []) void fn();
+        await new Promise((r) => setTimeout(r, 20));
+        abortCtrl.abort();
+        await abortTask;
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(fakeNotifyCalls, 0, 'Abort 期间绝不能误触发安全验证桌面通知');
+        assert.notEqual(store.progress.currentTime, '等待安全验证', 'Abort 后绝不能写入等待安全验证状态');
+        assert.equal(abortDoc.title, '原始标题', 'Abort 后不得泄漏标题闪烁定时器');
+
+        // 4. Bug 3: exitCaptchaWait 恢复播放失败时必须真正重试，并在连续失败 3 次后熔断退出任务
+        store.config.randomDelayBase = 0.05;
+        store.setCourseRunning(true);
+        let resumeFailCount = 0;
+        let showBreakerCaptcha = true;
+        const breakerVideo: any = {
+          duration: 240,
+          currentTime: 50,
+          ended: false,
+          paused: false,
+          muted: true,
+          playbackRate: 1,
+          isConnected: true,
+          play: async () => {
+            if (!showBreakerCaptcha) {
+              resumeFailCount++;
+              throw new Error(`mock play blocked #${resumeFailCount}`);
+            }
+            breakerVideo.paused = false;
+          },
+          pause: () => { breakerVideo.paused = true; },
+          addEventListener: () => {},
+          removeEventListener: () => {}
+        };
+        const breakerDoc: any = {
+          title: '熔断测试页',
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=903' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: (sel: string) => (String(sel).includes('video') ? breakerVideo : null),
+          querySelectorAll: (sel: string) => {
+            const s = String(sel);
+            if (s === 'iframe') return [];
+            if (s.includes('yidun') || /dialog|modal|popup|verify/i.test(s)) {
+              return showBreakerCaptcha ? [timeoutPopup] : [];
+            }
+            return [];
+          }
+        };
+        const breakerCtrl = new AbortController();
+        let breakerResolved = false;
+        const breakerTask = playZhihuishuVideoTask(
+          breakerDoc,
+          { signal: breakerCtrl.signal, isCurrent: () => !breakerCtrl.signal.aborted },
+          { pollIntervalMs: 40 }
+        ).then(() => {
+          breakerResolved = true;
+        });
+
+        // 先让任务启动并挂上 videoElement，再进入等待态
+        showBreakerCaptcha = false;
+        breakerVideo.play = async () => {
+          breakerVideo.paused = false;
+        };
+        await new Promise((r) => setTimeout(r, 90));
+        // 切回弹窗出现 + 暂停，随后让验证后恢复 play() 连续失败
+        showBreakerCaptcha = true;
+        breakerVideo.paused = true;
+        await new Promise((r) => setTimeout(r, 120));
+        breakerVideo.play = async () => {
+          resumeFailCount++;
+          throw new Error(`mock play blocked #${resumeFailCount}`);
+        };
+        showBreakerCaptcha = false;
+        await new Promise((r) => setTimeout(r, 600));
+
+        assert.equal(resumeFailCount, 3, `验证关闭后 play() 失败必须重试满 3 次，实际=${resumeFailCount}`);
+        assert.equal(breakerResolved, true, '连续 3 次恢复播放失败后必须熔断结束任务');
+        assert.equal(store.isCourseRunning, false);
+        assert.equal(store.progress.currentTime, '恢复播放失败');
+        breakerCtrl.abort();
+        await breakerTask;
+      } finally {
+        store.config.randomDelayBase = prevDelayBase;
+        store.config.randomDelayJitter = prevDelayJitter;
+        store.config.captchaAutoSolve = prevCaptchaAutoSolve;
+        store.config.captchaWaitGiveUpMs = prevWaitGiveUp;
+        (globalThis as any).GM_notification = prevNotify;
+        store.acknowledgeAllErrors();
+        clearZhihuishuAutoStop();
         clearZhihuishuCompletionSuppression();
       }
     });
