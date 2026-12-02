@@ -951,7 +951,8 @@ export const captureCaptchaImageWithGeometry = async (
     return null;
   }
   if (typeof window === 'undefined') return null;
-  const cap = await captureVisibleTabViaExtension(signal);  if (!cap.ok || !cap.dataUrl) {
+  const cap = await captureVisibleTabViaExtension(signal);
+  if (!cap.ok || !cap.dataUrl) {
     lastCaptureFailures.push(`EXT_CAPTURE_FAIL:${cap.code || 'UNKNOWN'}`);
     return null;
   }

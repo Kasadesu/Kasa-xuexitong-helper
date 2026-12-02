@@ -894,6 +894,20 @@ export const isZhihuishuExamPage = (doc?: Document, url?: string): boolean => {
 };
 
 /**
+ * 读取智慧树的播放倍速设置（默认 1.0）。
+ *
+ * 只允许平台播放器**官方提供**的倍速值（1.0 / 1.25 / 1.5）。
+ * 传入其它值一律回落到 1.0 —— 避免因为配置手误写了个 16.0
+ * 之类平台根本不支持的倍速，反而更容易被判定为异常。
+ */
+export const getZhihuishuPlaybackRate = (): number => {
+  const ALLOWED = [1.0, 1.25, 1.5];
+  const raw = Number(store.config.zhihuishuPlaybackRate);
+  if (!Number.isFinite(raw)) return 1.0;
+  return ALLOWED.includes(raw) ? raw : 1.0;
+};
+
+/**
  * Checks whether the current page is a Zhihuishu video learning page (excluding exam/homework pages)
  */
 export const isZhihuishuVideoPage = (doc?: Document, url?: string): boolean => {
@@ -2414,20 +2428,31 @@ export const findNextZhihuishuVideoItem = (doc: Document): HTMLElement | null =>
 
   const currentIndex = findActiveAiLessonIndex(aiItems, doc);
   if (currentIndex >= 0) {
+    // 先向后找（正常连播方向）
     for (let i = currentIndex + 1; i < aiItems.length; i++) {
       if (!isAiLessonItemFinished(aiItems[i], doc)) {
         const target = getAiClickTarget(aiItems[i]);
         if (target) return target;
       }
     }
+    // 再向前回找：处理"前面还有漏掉的小节"（例如用户手动跳到中间，或
+    // 之前某节因验证/风控被跳过）。
+    //
+    // 事故背景（线上实拍）：目录里 7.2、7.4 显示空心圈（未完成），
+    // 但脚本报告「目录中未发现更多未完成视频」就停了。
+    // 原因是这里原本额外要求条目文本包含 `未完成|未学习|未开始|学习中|0%`
+    // 这类**状态词**，而该平台的目录项只显示标题（如「7.2 感知机模型」），
+    // 完成状态完全由前置圆圈图标表达 —— 于是这些未完成小节全被跳过。
+    //
+    // 判据改为：只用图标/类名（isAiLessonItemFinished）+ 本轮会话已完成记录，
+    // 不再要求文本里出现状态词。
     for (let i = 0; i < currentIndex; i++) {
       const item = aiItems[i];
       const text = getNormalizedText(item);
       if (sessionCompletedLessonLabels.has(text)) continue;
-      if (/(?:未完成|未学习|未开始|学习中|\b0%)/.test(text) && !isAiLessonItemFinished(item, doc)) {
-        const target = getAiClickTarget(item);
-        if (target) return target;
-      }
+      if (isAiLessonItemFinished(item, doc)) continue;
+      const target = getAiClickTarget(item);
+      if (target) return target;
     }
     return null;
   }
@@ -2578,11 +2603,20 @@ export const findOrExpandNextZhihuishuVideoItem = async (
     const headerTitle = getNormalizedText(header) || `第 ${i + 1} 章`;
     store.addLog(`当前章节已学完，正在展开下一章【${headerTitle}】...`, 'info');
 
-    // 后台标签页点击目录是脚本铁证：等页面可见后再动手
+    // 后台标签页点击目录是脚本铁证：默认等页面可见后再动手。
+    // 与切集一致，可用 allowHiddenTabSwitch 放宽（无人值守场景需要）。
     if (isPageHidden(doc)) {
-      store.addLog('页面处于后台，已暂缓展开章节以免触发风控，等待页面恢复可见...', 'warning');
-      const visible = await waitForPageVisible(signal, { doc, timeoutMs: 90000 });
-      if (!visible || !isCurrent() || signal.aborted) return null;
+      if (store.config.allowHiddenTabSwitch) {
+        store.addLog(
+          '页面处于后台，已按【允许后台切集】设置继续展开章节（注意：后台点击更易触发风控）',
+          'warning'
+        );
+      } else {
+        store.addLog('页面处于后台，已暂缓展开章节以免触发风控，等待页面恢复可见...', 'warning');
+        const visible = await waitForPageVisible(signal, { doc, timeoutMs: 90000 });
+        if (!visible || !isCurrent() || signal.aborted) return null;
+        store.addLog('页面已恢复可见，继续展开章节', 'info');
+      }
     }
 
     // 连续展开/切课是高频风控特征：先过一道拟人节奏预算
@@ -2645,7 +2679,7 @@ export const findOrExpandNextZhihuishuVideoItem = async (
 };
 
 /**
- * Handles Zhihuishu H5 video playback at strict 1.0x muted speed, popup quizzes, and chapter progression
+ * Handles Zhihuishu H5 video playback (configurable 1.0/1.25/1.5x, default 1.0x), popup quizzes, and chapter progression
  */
 export const playZhihuishuVideoTask = async (
   doc: Document,
@@ -2955,7 +2989,10 @@ export const playZhihuishuVideoTask = async (
       captchaWaitStartedAt = 0;
       restoreCaptchaTitle();
       recordZhihuishuFlightEvent('安全验证弹窗已关闭', getLessonTitle(), doc);
-      store.addLog('安全验证弹窗已确认关闭，正在自动恢复 1.0x 原速播放...', 'success');
+      store.addLog(
+        `安全验证弹窗已确认关闭，正在自动恢复 ${getZhihuishuPlaybackRate()}x 播放...`,
+        'success'
+      );
 
       // 必须把 currentTime 从"等待安全验证"改回真实播放时间。
       // 事故背景：原来只把 status 置为 playing，currentTime 仍是旧值，
@@ -2990,7 +3027,7 @@ export const playZhihuishuVideoTask = async (
         !isCurrentVideoFinished()
       ) {
         try {
-          videoElement.playbackRate = 1.0;
+          videoElement.playbackRate = getZhihuishuPlaybackRate();
           videoElement.muted = true;
           await videoElement.play();
           captchaResumeFailures = 0;
@@ -3351,12 +3388,30 @@ export const playZhihuishuVideoTask = async (
               return finish();
             }
 
-            // 后台页面切集是脚本铁证
+            // 后台切集：默认仍等一下页面可见（后台点击是脚本铁证），
+            // 但允许通过配置放宽为"后台也照常切集"。
+            //
+            // 为什么提供这个开关：无人值守场景下用户往往切去别的标签页，
+            // 若严格等待可见，刷课会一直卡在这里（最多等 90 秒后放弃本次）。
+            // 放宽的代价是后台点击更容易被平台判定为脚本，可能触发安全验证
+            // 甚至被踢回首页 —— 由使用者自行权衡。
             if (isPageHidden(doc)) {
-              store.addLog('页面处于后台，已暂缓切集以免触发风控，等待页面恢复可见...', 'warning');
-              const visible = await waitForPageVisible(context.signal, { doc, timeoutMs: 90000 });
-              if (settled || !visible || !context.isCurrent() || context.signal.aborted) {
-                return finish();
+              if (store.config.allowHiddenTabSwitch) {
+                store.addLog(
+                  '页面处于后台，已按【允许后台切集】设置继续切集（注意：后台点击更易触发风控）',
+                  'warning'
+                );
+              } else {
+                store.addLog(
+                  '页面处于后台，已暂缓切集以免触发风控，等待页面恢复可见...' +
+                    '（可在 AI 设置中开启【允许后台切集】跳过此等待）',
+                  'warning'
+                );
+                const visible = await waitForPageVisible(context.signal, { doc, timeoutMs: 90000 });
+                if (settled || !visible || !context.isCurrent() || context.signal.aborted) {
+                  return finish();
+                }
+                store.addLog('页面已恢复可见，继续切集', 'info');
               }
             }
 
@@ -3695,7 +3750,7 @@ export const playZhihuishuVideoTask = async (
         dismissZhihuishuTipDialog(doc);
 
         try {
-          videoElement.playbackRate = 1.0;
+          videoElement.playbackRate = getZhihuishuPlaybackRate();
           videoElement.muted = true;
           await videoElement.play();
           if (!settled) {
@@ -3831,12 +3886,12 @@ export const playZhihuishuVideoTask = async (
                 !isCurrentVideoFinished()
               ) {
                 try {
-                  videoElement.playbackRate = 1.0;
+                  videoElement.playbackRate = getZhihuishuPlaybackRate();
                   videoElement.muted = true;
                   await videoElement.play();
                   if (!settled) {
                     store.updateProgress({ status: 'playing' });
-                    store.addLog('智慧树弹题处理完毕，已恢复 1.0x 原速播放', 'success');
+                    store.addLog(`智慧树弹题处理完毕，已恢复 ${getZhihuishuPlaybackRate()}x 播放`, 'success');
                   }
                 } catch (err) {
                   store.addLog(`弹题关闭后恢复播放失败: ${String(err)}`, 'warning');
@@ -3888,15 +3943,15 @@ export const playZhihuishuVideoTask = async (
             startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
             lessonStartedAt = Date.now();
             try {
-              // Strictly enforce 1.0x original playback rate and muted autoplay
-              videoElement.playbackRate = 1.0;
+              // Enforce configured playback rate (official 1.0/1.25/1.5 options only) and muted autoplay
+              videoElement.playbackRate = getZhihuishuPlaybackRate();
               videoElement.muted = true;
 
               videoElement.addEventListener('timeupdate', onTimeUpdate);
               videoElement.addEventListener('pause', onPause);
               videoElement.addEventListener('ended', onEnded);
 
-              store.addLog('启动智慧树 1.0x 原速静音播放', 'info');
+              store.addLog(`启动智慧树 ${getZhihuishuPlaybackRate()}x 静音播放`, 'info');
               await videoElement.play();
               if (settled || !context.isCurrent() || context.signal.aborted) {
                 return finish(true);

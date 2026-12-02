@@ -60,6 +60,8 @@
 		},
 		captchaAutoSolve: false,
 		captchaWaitGiveUpMs: 6e5,
+		allowHiddenTabSwitch: false,
+		zhihuishuPlaybackRate: 1,
 		panelMinimized: false,
 		panelPosition: {
 			x: typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth - 340 : 1e3,
@@ -2905,6 +2907,37 @@ input:checked + .toggle-slider:before {
           </div>
         </div>
 
+        <div class="setting-item">
+          <div class="setting-label">
+            <span>允许后台切集（无人值守）</span>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-allow-hidden-switch" ${cfg.allowHiddenTabSwitch ? "checked" : ""}>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            默认情况下，页面处于后台时脚本会暂停切集/展开章节并最多等待 90 秒，
+            因为"看不见却在点击"是平台判定脚本的强特征，容易触发安全验证或被踢回首页。
+            开启后会在后台照常操作，代价是风控命中率上升。
+          </div>
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label">
+            <span>智慧树播放倍速</span>
+          </div>
+          <select class="setting-select" id="cfg-zhs-playback-rate">
+            <option value="1" ${!cfg.zhihuishuPlaybackRate || cfg.zhihuishuPlaybackRate === 1 ? "selected" : ""}>1.0x（原速，最稳妥）</option>
+            <option value="1.25" ${cfg.zhihuishuPlaybackRate === 1.25 ? "selected" : ""}>1.25x</option>
+            <option value="1.5" ${cfg.zhihuishuPlaybackRate === 1.5 ? "selected" : ""}>1.5x（平台官方支持的最快档）</option>
+          </select>
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            仅列出智慧树播放器自带的三档，其它倍速会被忽略回退到 1.0x。
+            注意：平台支持该倍速播放，不代表学时按该倍速折算——首次使用建议先刷一节，
+            确认课程进度与学时正常记录后再继续。
+          </div>
+        </div>
+
         <div style="margin-top: 16px; margin-bottom: 6px;">
           <button type="button" class="kasa-btn-save" id="btn-save-config">保存设置</button>
         </div>
@@ -3020,6 +3053,22 @@ input:checked + .toggle-slider:before {
 				captchaWaitMinsInput.value = String(safeMins);
 				store.updateConfig({ captchaWaitGiveUpMs: safeMins * 60 * 1e3 });
 			});
+			const allowHiddenSwitchCheck = tabContent.querySelector("#cfg-allow-hidden-switch");
+			allowHiddenSwitchCheck?.addEventListener("change", () => {
+				store.updateConfig({ allowHiddenTabSwitch: allowHiddenSwitchCheck.checked });
+				store.addLog(allowHiddenSwitchCheck.checked ? "已允许后台切集：页面在后台时也会继续操作（注意后台点击更易触发风控）" : "已关闭后台切集：页面在后台时将暂停切集并等待恢复可见", allowHiddenSwitchCheck.checked ? "warning" : "info");
+			});
+			const zhsRateSelect = tabContent.querySelector("#cfg-zhs-playback-rate");
+			zhsRateSelect?.addEventListener("change", () => {
+				const rate = Number(zhsRateSelect.value);
+				const safeRate = [
+					1,
+					1.25,
+					1.5
+				].includes(rate) ? rate : 1;
+				store.updateConfig({ zhihuishuPlaybackRate: safeRate });
+				store.addLog(safeRate === 1 ? "智慧树播放倍速已设为 1.0x 原速" : `智慧树播放倍速已设为 ${safeRate}x（建议先刷一节确认学时记录正常）`, safeRate === 1 ? "info" : "warning");
+			});
 			const providerSelect = tabContent.querySelector("#cfg-provider");
 			providerSelect?.addEventListener("change", () => {
 				const provider = providerSelect.value;
@@ -3117,6 +3166,13 @@ input:checked + .toggle-slider:before {
 					essay: typeEssay ? typeEssay.checked : store.config.enabledQuestionTypes?.essay !== false
 				};
 				const captchaAutoSolve = captchaAutoSolveCheck ? captchaAutoSolveCheck.checked : Boolean(store.config.captchaAutoSolve);
+				const allowHiddenTabSwitch = allowHiddenSwitchCheck ? allowHiddenSwitchCheck.checked : Boolean(store.config.allowHiddenTabSwitch);
+				const zhsRateRaw = zhsRateSelect ? Number(zhsRateSelect.value) : Number(store.config.zhihuishuPlaybackRate);
+				const zhihuishuPlaybackRate = [
+					1,
+					1.25,
+					1.5
+				].includes(zhsRateRaw) ? zhsRateRaw : 1;
 				const waitMinsRaw = Number(captchaWaitMinsInput?.value ?? "");
 				const captchaWaitGiveUpMs = Number.isFinite(waitMinsRaw) && waitMinsRaw > 0 ? Math.min(120, Math.max(1, Math.round(waitMinsRaw))) * 60 * 1e3 : store.config.captchaWaitGiveUpMs ?? 6e5;
 				store.updateConfig({
@@ -3129,7 +3185,9 @@ input:checked + .toggle-slider:before {
 					reasoningEffort: reasoning,
 					enabledQuestionTypes,
 					captchaAutoSolve,
-					captchaWaitGiveUpMs
+					captchaWaitGiveUpMs,
+					allowHiddenTabSwitch,
+					zhihuishuPlaybackRate
 				});
 				store.addLog("AI 配置已成功保存！", "success");
 				if (saveBtn) {
@@ -30525,6 +30583,16 @@ input:checked + .toggle-slider:before {
 		if (typeof targetDoc.querySelector === "function") return isRealExamNode(targetDoc.querySelector(examSel));
 		return false;
 	};
+	var getZhihuishuPlaybackRate = () => {
+		const ALLOWED = [
+			1,
+			1.25,
+			1.5
+		];
+		const raw = Number(store.config.zhihuishuPlaybackRate);
+		if (!Number.isFinite(raw)) return 1;
+		return ALLOWED.includes(raw) ? raw : 1;
+	};
 	var isZhihuishuVideoPage = (doc, url) => {
 		const targetUrl = url ?? doc?.location?.href ?? (typeof window !== "undefined" ? window.location?.href || "" : "");
 		if (!isZhihuishuHost(targetUrl)) return false;
@@ -31401,10 +31469,9 @@ input:checked + .toggle-slider:before {
 				const item = aiItems[i];
 				const text = getNormalizedText(item);
 				if (sessionCompletedLessonLabels.has(text)) continue;
-				if (/(?:未完成|未学习|未开始|学习中|\b0%)/.test(text) && !isAiLessonItemFinished(item, doc)) {
-					const target = getAiClickTarget(item);
-					if (target) return target;
-				}
+				if (isAiLessonItemFinished(item, doc)) continue;
+				const target = getAiClickTarget(item);
+				if (target) return target;
 			}
 			return null;
 		}
@@ -31489,11 +31556,15 @@ input:checked + .toggle-slider:before {
 			const headerTitle = getNormalizedText(header) || `第 ${i + 1} 章`;
 			store.addLog(`当前章节已学完，正在展开下一章【${headerTitle}】...`, "info");
 			if (isPageHidden(doc)) {
-				store.addLog("页面处于后台，已暂缓展开章节以免触发风控，等待页面恢复可见...", "warning");
-				if (!await waitForPageVisible(signal, {
-					doc,
-					timeoutMs: 9e4
-				}) || !isCurrent() || signal.aborted) return null;
+				if (store.config.allowHiddenTabSwitch) store.addLog("页面处于后台，已按【允许后台切集】设置继续展开章节（注意：后台点击更易触发风控）", "warning");
+				else {
+					store.addLog("页面处于后台，已暂缓展开章节以免触发风控，等待页面恢复可见...", "warning");
+					if (!await waitForPageVisible(signal, {
+						doc,
+						timeoutMs: 9e4
+					}) || !isCurrent() || signal.aborted) return null;
+					store.addLog("页面已恢复可见，继续展开章节", "info");
+				}
 			}
 			await awaitSideEffectSlot("expand", { signal });
 			if (!isCurrent() || signal.aborted) return null;
@@ -31715,7 +31786,7 @@ input:checked + .toggle-slider:before {
 				captchaWaitStartedAt = 0;
 				restoreCaptchaTitle();
 				recordZhihuishuFlightEvent("安全验证弹窗已关闭", getLessonTitle(), doc);
-				store.addLog("安全验证弹窗已确认关闭，正在自动恢复 1.0x 原速播放...", "success");
+				store.addLog(`安全验证弹窗已确认关闭，正在自动恢复 ${getZhihuishuPlaybackRate()}x 播放...`, "success");
 				const fmt = (secs) => {
 					if (!secs || isNaN(secs)) return "00:00";
 					return `${Math.floor(secs / 60).toString().padStart(2, "0")}:${Math.floor(secs % 60).toString().padStart(2, "0")}`;
@@ -31732,7 +31803,7 @@ input:checked + .toggle-slider:before {
 					} catch {}
 				};
 				if (!settled && !isHandlingFinish && context.isCurrent() && !context.signal.aborted && videoElement && videoElement.paused && !isCurrentVideoFinished()) try {
-					videoElement.playbackRate = 1;
+					videoElement.playbackRate = getZhihuishuPlaybackRate();
 					videoElement.muted = true;
 					await videoElement.play();
 					captchaResumeFailures = 0;
@@ -31962,12 +32033,16 @@ input:checked + .toggle-slider:before {
 								return finish();
 							}
 							if (isPageHidden(doc)) {
-								store.addLog("页面处于后台，已暂缓切集以免触发风控，等待页面恢复可见...", "warning");
-								const visible = await waitForPageVisible(context.signal, {
-									doc,
-									timeoutMs: 9e4
-								});
-								if (settled || !visible || !context.isCurrent() || context.signal.aborted) return finish();
+								if (store.config.allowHiddenTabSwitch) store.addLog("页面处于后台，已按【允许后台切集】设置继续切集（注意：后台点击更易触发风控）", "warning");
+								else {
+									store.addLog("页面处于后台，已暂缓切集以免触发风控，等待页面恢复可见...（可在 AI 设置中开启【允许后台切集】跳过此等待）", "warning");
+									const visible = await waitForPageVisible(context.signal, {
+										doc,
+										timeoutMs: 9e4
+									});
+									if (settled || !visible || !context.isCurrent() || context.signal.aborted) return finish();
+									store.addLog("页面已恢复可见，继续切集", "info");
+								}
 							}
 							await awaitSideEffectSlot("switch", {
 								signal: context.signal,
@@ -32146,7 +32221,7 @@ input:checked + .toggle-slider:before {
 					if (isHandlingFinish || isCurrentVideoFinished() || !videoElement || !videoElement.paused || findVisiblePopupTestDialog(doc) || isSolvingPopup) return;
 					dismissZhihuishuTipDialog(doc);
 					try {
-						videoElement.playbackRate = 1;
+						videoElement.playbackRate = getZhihuishuPlaybackRate();
 						videoElement.muted = true;
 						await videoElement.play();
 						if (!settled) store.updateProgress({ status: "playing" });
@@ -32229,12 +32304,12 @@ input:checked + .toggle-slider:before {
 								if (dialogSig) popupSigAttempts.delete(dialogSig);
 								trippedPopupSig = null;
 								if (!settled && !isHandlingFinish && context.isCurrent() && !context.signal.aborted && videoElement && videoElement.paused && !isCurrentVideoFinished()) try {
-									videoElement.playbackRate = 1;
+									videoElement.playbackRate = getZhihuishuPlaybackRate();
 									videoElement.muted = true;
 									await videoElement.play();
 									if (!settled) {
 										store.updateProgress({ status: "playing" });
-										store.addLog("智慧树弹题处理完毕，已恢复 1.0x 原速播放", "success");
+										store.addLog(`智慧树弹题处理完毕，已恢复 ${getZhihuishuPlaybackRate()}x 播放`, "success");
 									}
 								} catch (err) {
 									store.addLog(`弹题关闭后恢复播放失败: ${String(err)}`, "warning");
@@ -32273,12 +32348,12 @@ input:checked + .toggle-slider:before {
 							startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
 							lessonStartedAt = Date.now();
 							try {
-								videoElement.playbackRate = 1;
+								videoElement.playbackRate = getZhihuishuPlaybackRate();
 								videoElement.muted = true;
 								videoElement.addEventListener("timeupdate", onTimeUpdate);
 								videoElement.addEventListener("pause", onPause);
 								videoElement.addEventListener("ended", onEnded);
-								store.addLog("启动智慧树 1.0x 原速静音播放", "info");
+								store.addLog(`启动智慧树 ${getZhihuishuPlaybackRate()}x 静音播放`, "info");
 								await videoElement.play();
 								if (settled || !context.isCurrent() || context.signal.aborted) return finish(true);
 								onTimeUpdate();
@@ -32339,6 +32414,7 @@ input:checked + .toggle-slider:before {
 		isCoursePausedByUser = false;
 		processedIframeDocs = new WeakSet();
 		scanDebounceTimer = null;
+		userStartedCourse = false;
 		start() {
 			store.addLog("脚本已启动，正在检测页面任务", "info");
 			const url = window.location.href;
@@ -32444,6 +32520,8 @@ input:checked + .toggle-slider:before {
 				else if (store.progress.status === "paused" || this.isCoursePausedByUser) this.resumeCourse();
 				else {
 					this.isCoursePausedByUser = false;
+					this.userStartedCourse = true;
+					store.addLog("已开始刷课，正在检测课程任务...", "info");
 					Promise.resolve().then(() => this.triggerScan());
 				}
 				return;
@@ -32453,6 +32531,7 @@ input:checked + .toggle-slider:before {
 		}
 		pauseCourse() {
 			this.isCoursePausedByUser = true;
+			this.userStartedCourse = false;
 			this.isZhihuishuVideoRunning = false;
 			this.watchdog.renew();
 			try {
@@ -32464,6 +32543,7 @@ input:checked + .toggle-slider:before {
 		}
 		resumeCourse() {
 			this.isCoursePausedByUser = false;
+			this.userStartedCourse = true;
 			clearZhihuishuCompletionSuppression();
 			clearZhihuishuAutoStop();
 			this.processedIframeDocs = new WeakSet();
@@ -32547,10 +32627,23 @@ input:checked + .toggle-slider:before {
 			if (isZhihuishuVideoPage(document)) {
 				store.setActionMode("course");
 				if (this.isCoursePausedByUser) return;
+				if (!this.userStartedCourse) {
+					if (!store.isCourseRunning && store.progress.status === "idle") store.updateProgress({
+						title: "已检测到智慧树视频，点击【开始刷课】启动",
+						status: "idle",
+						percent: 0,
+						currentTime: "未开始"
+					});
+					return;
+				}
 				if (isZhihuishuAutoStopped()) return;
 				if (isZhihuishuCaptchaWaitTimedOut()) {
 					if (findVisibleZhihuishuCaptchaDialog(document)) {
 						if (store.isCourseRunning) store.setCourseRunning(false);
+						return;
+					}
+					if (!this.userStartedCourse) {
+						clearZhihuishuAutoStop();
 						return;
 					}
 					clearZhihuishuAutoStop();

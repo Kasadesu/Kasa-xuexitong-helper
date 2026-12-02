@@ -114,7 +114,8 @@ import {
   notifyUserCaptchaRequired,
   isZhihuishuCaptchaWaitTimedOut,
   markCaptchaTimeoutForTest,
-  clearCaptchaTimeoutForTest
+  clearCaptchaTimeoutForTest,
+  getZhihuishuPlaybackRate
 } from '../src/adapters/zhihuishu-video';
 import { ChapterScheduler } from '../src/core/scheduler';
 import { PANEL_STYLES } from '../src/ui/style';
@@ -135,6 +136,7 @@ import {
   getLastAiQueryFailure
 } from '../src/adapters/ai-solver/client';
 import { store } from '../src/store';
+import { isPageHidden } from '../src/core/human-input';
 import { isFinishedTask, isInternalChildOfTask } from '../src/core/iframe';
 import {
   extractCaptchaInstruction,
@@ -5185,6 +5187,77 @@ C 是温迪（风神巴巴托斯）
           null
         );
 
+        // 4.5 线上实拍：AI 课程目录里"未完成"只由空心圈图标表达，标题不含任何状态词。
+        //     旧实现向前回找时额外要求文本含「未完成/未学习/0%」等状态词，
+        //     导致 7.2、7.4 这类只显示标题的未完成小节被全部跳过，
+        //     脚本误报「目录中未发现更多未完成视频」而停下。
+        {
+          const makeAiRow = (title: string, opts: { finished?: boolean; current?: boolean } = {}) => {
+            const finishIcon: any = opts.finished
+              ? { tagName: 'svg', className: '_check_x12', getAttribute: () => '已完成', closest: () => null }
+              : null;
+            const textEl: any = { tagName: 'p', innerText: title, textContent: title };
+            const row: any = {
+              tagName: 'div',
+              className: opts.current ? '_row_k9 _active_k9' : '_row_k9',
+              // 关键：标题里**没有**任何"未完成"字样，只有标题本身
+              innerText: title,
+              textContent: title,
+              children: finishIcon ? [finishIcon, textEl] : [textEl],
+              parentElement: null,
+              _clicked: 0,
+              classList: {
+                contains: (c: string) => (opts.current ? c === '_active_k9' : false)
+              },
+              getAttribute: () => null,
+              hasAttribute: () => false,
+              closest: () => null,
+              contains: (o: any) => o === textEl,
+              querySelector: (sel: string) => {
+                if (sel.includes('svg') || sel.includes('check')) return finishIcon;
+                if (sel.includes('p')) return textEl;
+                return null;
+              },
+              querySelectorAll: () => [],
+              getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 30 }),
+              click: () => {
+                row._clicked++;
+              },
+              addEventListener: () => {},
+              removeEventListener: () => {}
+            };
+            return row;
+          };
+
+          const r71 = makeAiRow('7.1 感知机', { finished: true });
+          const r72 = makeAiRow('7.2 感知机模型', { finished: false }); // 空心圈，未完成
+          const r73 = makeAiRow('7.3 单隐含层MLP', { finished: true });
+          const r74 = makeAiRow('7.4 损失函数', { finished: false }); // 空心圈，未完成
+          const r75 = makeAiRow('7.5 Back Propagation 算法', { finished: true, current: true });
+
+          const aiDocAll: any = {
+            defaultView: makeDocView(),
+            querySelectorAll: (sel: string) => {
+              const s = String(sel);
+              if (s === 'iframe') return [];
+              if (s.includes('chapter-content') || s.includes('el-collapse') || s.includes('catalog')) {
+                return [r71, r72, r73, r74, r75];
+              }
+              if (s === '*') return [r71, r72, r73, r74, r75];
+              return [];
+            },
+            querySelector: () => null
+          };
+
+          const nextFrom70 = findNextZhihuishuVideoItem(aiDocAll);
+          assert.ok(nextFrom70, '当前在 7.5（末尾）时，必须能回找到前面未完成的 7.2/7.4');
+          const label = (nextFrom70 as any)?.innerText || (nextFrom70 as any)?.textContent || '';
+          assert.ok(
+            /\b7\.2\b/.test(String(label)),
+            `应回找到更早的 7.2（实际返回 ${JSON.stringify(label)}）——旧实现在此返回 null，导致误报"没有更多未完成视频"`
+          );
+        }
+
         // 5. playZhihuishuVideoTask 场景 A：1.0x 原速静音、不篡改 currentTime、弹题期间不盲播、解完恢复播放、完播切集
         store.config.autoNextChapter = true;
         store.config.randomDelayBase = 0.5;
@@ -5890,6 +5963,9 @@ C 是温迪（风神巴巴托斯）
         };
 
         const videoScheduler = new ChapterScheduler();
+        // 线上反馈：未经「开始刷课」不得自动播放。因此测试必须先模拟用户点击开始，
+        // 才能进入原有的"防重入"断言路径。
+        (videoScheduler as any).userStartedCourse = true;
         const p1 = (videoScheduler as any).runPipeline();
         // 尚未结束时并发调用 runPipeline()，必须被 isZhihuishuVideoRunning 拦截
         assert.equal((videoScheduler as any).isZhihuishuVideoRunning, true);
@@ -6707,6 +6783,8 @@ C 是温迪（风神巴巴托斯）
         };
 
         const schedPopup = new ChapterScheduler();
+        // 需先授权（模拟用户点「开始刷课」），否则 runPipeline 会在授权门前直接返回
+        (schedPopup as any).userStartedCourse = true;
         assert.equal(isZhihuishuExamPage((globalThis as any).document), false, '弹题内部元素不可误判为智慧树考试页');
         assert.equal((schedPopup as any).isStandaloneQuiz((globalThis as any).document), false, '视频页含 .dialog-test 时 isStandaloneQuiz 必须为 false');
         const pipeP = (schedPopup as any).runPipeline();
@@ -6795,6 +6873,8 @@ C 是温迪（风神巴巴托斯）
           documentElement: { querySelectorAll: () => [] }
         };
         const schedSuppress = new ChapterScheduler();
+        // 需先授权（模拟用户已点「开始刷课」），否则授权门会拦掉后续所有 runPipeline
+        (schedSuppress as any).userStartedCourse = true;
         await (schedSuppress as any).runPipeline();
         await (schedSuppress as any).runPipeline();
         assert.equal(lessonPlayCount, 1, '同小节完播后连续心跳绝不可无限重启');
@@ -7336,9 +7416,14 @@ C 是温迪（风神巴巴托斯）
         store.updateProgress({ status: 'idle', title: '等待任务开始...', percent: 0 });
         const sched = new ChapterScheduler();
         try {
+          // 新流程：进入视频页不再自动开播，必须先点「开始刷课」。
+          // 这里显式走一次按钮，验证授权→启动→暂停→恢复的完整联动。
+          assert.equal(store.isCourseRunning, false, '进入视频页时绝不可自动开播（线上反馈的问题）');
+          sched.togglePrimaryAction();
+          await new Promise((r) => setTimeout(r, 40));
           const p1 = (sched as any).runPipeline();
           assert.equal(store.actionMode, 'course', '智慧树视频页必须自动切为刷课模式');
-          assert.equal(store.isCourseRunning, true, '进入刷课流程时 isCourseRunning 必须为 true');
+          assert.equal(store.isCourseRunning, true, '点击开始刷课后 isCourseRunning 必须为 true');
           assert.deepEqual((card as any).getPrimaryActionState(), { text: '暂停刷课', stateClass: 'pause' });
 
           // 用户点击【暂停刷课】
@@ -11943,6 +12028,187 @@ C 是温迪（风神巴巴托斯）
 
         resumeCtrl.abort();
         await resumeTask.catch(() => {});
+
+        // ---------- Y. 未点「开始刷课」绝不自动播放（线上反馈的头号问题） ----------
+        // 「每次点进视频一开始，我还没点开始刷课就自动开始了」
+        // 根因：start() 的心跳与 MutationObserver 无条件 triggerScan，
+        // 而 runPipeline 在视频页直接 setCourseRunning(true) + play()，从不检查授权。
+        const prevWinY = (globalThis as any).window;
+        const setUrlY = (u: string) => {
+          const p = new URL(u);
+          (globalThis as any).window = {
+            location: { href: p.href, hostname: p.hostname, pathname: p.pathname, search: p.search },
+            setTimeout,
+            clearTimeout,
+            setInterval,
+            clearInterval,
+            addEventListener: () => {},
+            removeEventListener: () => {}
+          };
+        };
+        setUrlY('https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=777');
+
+        let autoPlayCalls = 0;
+        const autoVid: any = {
+          playbackRate: 1,
+          muted: false,
+          duration: 120,
+          currentTime: 0,
+          paused: true,
+          ended: false,
+          isConnected: true,
+          play: async () => {
+            autoPlayCalls++;
+            autoVid.paused = false;
+          },
+          pause: () => {
+            autoVid.paused = true;
+          },
+          addEventListener: () => {},
+          removeEventListener: () => {}
+        };
+        (globalThis as any).document = {
+          readyState: 'complete',
+          location: (globalThis as any).window.location,
+          defaultView: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+          documentElement: { querySelectorAll: () => [] },
+          querySelector: (sel: string) => (String(sel).includes('#vjs_container_html5_api') ? autoVid : null),
+          querySelectorAll: () => []
+        };
+
+        store.updateProgress({ status: 'idle', title: '等待任务开始...', percent: 0 });
+        store.setCourseRunning(false);
+
+        const freshSched = new ChapterScheduler();
+        // 未授权状态下连续跑多次心跳（模拟进页面后的多次 triggerScan）
+        await (freshSched as any).runPipeline();
+        await (freshSched as any).runPipeline();
+        await (freshSched as any).runPipeline();
+
+        assert.equal(
+          autoPlayCalls,
+          0,
+          '未点「开始刷课」时绝不能调用 play()（线上反馈：进视频页就自动开始了）'
+        );
+        assert.equal(store.isCourseRunning, false, '未授权时 isCourseRunning 必须保持 false');
+        assert.equal(
+          (freshSched as any).isZhihuishuVideoRunning,
+          false,
+          '未授权时不得进入视频任务循环'
+        );
+        assert.equal(store.actionMode, 'course', '仍应切到刷课模式（面板按钮文案需要它）');
+        assert.ok(
+          store.progress.title.includes('点击【开始刷课】'),
+          `未授权时应提示用户点开始，实际标题=${store.progress.title}`
+        );
+
+        // 用户点击「开始刷课」后才应启动。
+        // 注意：这里不断言"开始后真的 play()"——runPipeline 会进入长驻播放循环
+        // （await playZhihuishuVideoTask），在单测里会一直挂住。本用例的目的
+        // 只是验证**授权门**：未授权时绝不播放、授权状态切换正确。
+        freshSched.togglePrimaryAction();
+        assert.equal((freshSched as any).userStartedCourse, true, '点击开始后必须置位授权');
+        assert.equal(
+          (freshSched as any).isCoursePausedByUser,
+          false,
+          '点击开始后不得处于"用户暂停"状态'
+        );
+
+        // 主动暂停 = 撤回授权：之后再心跳不得自己开播
+        freshSched.pauseCourse();
+        assert.equal((freshSched as any).userStartedCourse, false, '暂停必须撤回授权');
+        const playsAfterPause = autoPlayCalls;
+        await (freshSched as any).runPipeline();
+        await (freshSched as any).runPipeline();
+        assert.equal(
+          autoPlayCalls,
+          playsAfterPause,
+          '用户主动暂停后，心跳绝不可把课重新开起来'
+        );
+
+        freshSched.watchdog.abort();
+        (globalThis as any).window = prevWinY;
+
+        // ---------- Z. 「允许后台切集」开关 ----------
+        // 默认：后台时暂停切集并等待可见（后台点击是脚本铁证）
+        // 开启：后台也继续切集（无人值守场景，代价是风控命中率上升）
+        assert.equal(
+          store.config.allowHiddenTabSwitch,
+          false,
+          'allowHiddenTabSwitch 必须默认关闭（安全默认值）'
+        );
+
+        const hiddenDocZ: any = { hidden: false, visibilityState: 'hidden' };
+        const visibleDocZ: any = { hidden: false, visibilityState: 'visible' };
+        assert.equal(isPageHidden(hiddenDocZ), true, 'visibilityState=hidden 必须判定为后台');
+        assert.equal(isPageHidden(visibleDocZ), false, 'visibilityState=visible 必须判定为前台');
+
+        // 开关关闭 → 后台时应当暂停；开关开启 → 后台时继续
+        for (const [allow, expectPause] of [
+          [false, true],
+          [true, false]
+        ] as Array<[boolean, boolean]>) {
+          store.config.allowHiddenTabSwitch = allow;
+          const willPause = isPageHidden(hiddenDocZ) && !store.config.allowHiddenTabSwitch;
+          assert.equal(
+            willPause,
+            expectPause,
+            `allowHiddenTabSwitch=${allow} 时，后台切集${expectPause ? '必须暂停' : '必须继续'}`
+          );
+        }
+        // 前台时两种情况都应当继续
+        store.config.allowHiddenTabSwitch = false;
+        assert.equal(
+          isPageHidden(visibleDocZ) && !store.config.allowHiddenTabSwitch,
+          false,
+          '页面在前台时无论如何都不该暂停'
+        );
+        store.config.allowHiddenTabSwitch = false;
+
+        // ---------- AA. 智慧树播放倍速配置 ----------
+        // 1.5x / 1.25x 是智慧树播放器**官方提供**的选项，因此允许用户选择；
+        // 但必须做白名单校验——手误写成 16.0 之类平台根本不支持的倍速，
+        // 反而更容易被判定为异常，因此非法值一律回退 1.0x。
+        assert.equal(store.config.zhihuishuPlaybackRate, 1, '播放倍速必须默认 1.0x');
+
+        const prevRateAA = store.config.zhihuishuPlaybackRate;
+        for (const [input, expected, label] of [
+          [1, 1, '1.0x'],
+          [1.25, 1.25, '1.25x'],
+          [1.5, 1.5, '1.5x'],
+          [2, 1, '2.0x（平台不提供，必须回退）'],
+          [16, 1, '16.0x（恶意值，必须回退）'],
+          [0, 1, '0（非法，必须回退）'],
+          [-1, 1, '-1（非法，必须回退）'],
+          [Number.NaN, 1, 'NaN（必须回退）']
+        ] as Array<[number, number, string]>) {
+          store.config.zhihuishuPlaybackRate = input;
+          assert.equal(
+            getZhihuishuPlaybackRate(),
+            expected,
+            `倍速输入 ${label} 时应使用 ${expected}x，实际 ${getZhihuishuPlaybackRate()}x`
+          );
+        }
+        store.config.zhihuishuPlaybackRate = prevRateAA;
+
+        // AA2: 所有恢复播放的时机都必须重新应用配置倍速（而不是写死 1.0），
+        //      否则平台或用户改动后会被固定回去，导致"选了 1.5 却仍按 1.0 播"。
+        const zhsSrcAA = fs.readFileSync(
+          path.join(path.resolve(process.cwd()), 'src/adapters/zhihuishu-video.ts'),
+          'utf8'
+        );
+        assert.equal(
+          /videoElement\.playbackRate = 1\.0;/.test(zhsSrcAA),
+          false,
+          '不得再有写死 1.0 的赋值，否则会覆盖用户选择的倍速'
+        );
+        const rateAssignCountAA = (
+          zhsSrcAA.match(/videoElement\.playbackRate = getZhihuishuPlaybackRate\(\);/g) || []
+        ).length;
+        assert.ok(
+          rateAssignCountAA >= 4,
+          `启动/暂停恢复/弹题恢复/验证恢复四处都必须重新应用倍速，实际 ${rateAssignCountAA} 处`
+        );
       } finally {
         store.config.randomDelayBase = prevDelayBase;
         store.config.randomDelayJitter = prevDelayJitter;

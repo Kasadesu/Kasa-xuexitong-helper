@@ -31,6 +31,21 @@ export class ChapterScheduler {
   private processedIframeDocs = new WeakSet<Document>();
   private scanDebounceTimer: number | null = null;
 
+  /**
+   * 用户是否**明确点击过**「开始刷课」。
+   *
+   * 事故背景（线上反馈）：「每次点进视频，我还没点开始刷课就自动开始了」。
+   * 原因是 `start()` 里的心跳与 MutationObserver 会无条件 `triggerScan()`，
+   * 而 `runPipeline` 在智慧树视频页会直接 `setCourseRunning(true)` 并调用
+   * `play()` —— 从不检查用户是否授权。浏览器里的视频自动播放本身就是
+   * 有副作用的行为（可能是用户只想看看页面、或者并不想现在就刷），
+   * 因此必须有显式授权门。
+   *
+   * 该标志一旦置真，在本次页面生命周期内保持——用户点了开始就代表同意
+   * 后续自动连播，不需要每节都点一次；只有他主动暂停才置回 false。
+   */
+  private userStartedCourse = false;
+
   public start() {
     store.addLog('脚本已启动，正在检测页面任务', 'info');
 
@@ -174,7 +189,10 @@ export class ChapterScheduler {
       } else if (store.progress.status === 'paused' || this.isCoursePausedByUser) {
         this.resumeCourse();
       } else {
+        // 用户点击「开始刷课」——这是唯一能给刷课授权的入口
         this.isCoursePausedByUser = false;
+        this.userStartedCourse = true;
+        store.addLog('已开始刷课，正在检测课程任务...', 'info');
         void Promise.resolve().then(() => this.triggerScan());
       }
       return;
@@ -189,6 +207,8 @@ export class ChapterScheduler {
 
   public pauseCourse() {
     this.isCoursePausedByUser = true;
+    // 主动暂停 = 撤回授权，之后再进视频页也不会自己开播
+    this.userStartedCourse = false;
     this.isZhihuishuVideoRunning = false;
     this.watchdog.renew();
     try {
@@ -204,6 +224,8 @@ export class ChapterScheduler {
 
   public resumeCourse() {
     this.isCoursePausedByUser = false;
+    // 「继续刷课」同样属于明确授权
+    this.userStartedCourse = true;
     clearZhihuishuCompletionSuppression();
     // 用户明确要求重新开始：清除切集失败自停状态，重新允许尝试
     clearZhihuishuAutoStop();
@@ -348,6 +370,22 @@ export class ChapterScheduler {
       if (this.isCoursePausedByUser) {
         return;
       }
+      // 未经用户点「开始刷课」授权前，绝不自动播放。
+      //
+      // 线上反馈：「每次点进视频，我还没点开始刷课就自动开始了」。
+      // 这里只把面板显示切到"待开始"，不动视频——用户点按钮后
+      // togglePrimaryAction 会置位 userStartedCourse 并主动触发一次扫描。
+      if (!this.userStartedCourse) {
+        if (!store.isCourseRunning && store.progress.status === 'idle') {
+          store.updateProgress({
+            title: '已检测到智慧树视频，点击【开始刷课】启动',
+            status: 'idle',
+            percent: 0,
+            currentTime: '未开始'
+          });
+        }
+        return;
+      }
       // 反复切集失败时已自动停机：不再重试，避免持续触发平台风控
       if (isZhihuishuAutoStopped()) {
         return;
@@ -363,6 +401,12 @@ export class ChapterScheduler {
           if (store.isCourseRunning) {
             store.setCourseRunning(false);
           }
+          return;
+        }
+        // 只有用户仍在"刷课授权"状态时才自动恢复；
+        // 他已主动暂停的话，不能因为验证弹窗消失就把课开起来。
+        if (!this.userStartedCourse) {
+          clearZhihuishuAutoStop();
           return;
         }
         clearZhihuishuAutoStop();

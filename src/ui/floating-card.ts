@@ -477,6 +477,37 @@ export class FloatingCard extends HTMLElement {
           </div>
         </div>
 
+        <div class="setting-item">
+          <div class="setting-label">
+            <span>允许后台切集（无人值守）</span>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-allow-hidden-switch" ${cfg.allowHiddenTabSwitch ? 'checked' : ''}>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            默认情况下，页面处于后台时脚本会暂停切集/展开章节并最多等待 90 秒，
+            因为"看不见却在点击"是平台判定脚本的强特征，容易触发安全验证或被踢回首页。
+            开启后会在后台照常操作，代价是风控命中率上升。
+          </div>
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label">
+            <span>智慧树播放倍速</span>
+          </div>
+          <select class="setting-select" id="cfg-zhs-playback-rate">
+            <option value="1" ${!cfg.zhihuishuPlaybackRate || cfg.zhihuishuPlaybackRate === 1 ? 'selected' : ''}>1.0x（原速，最稳妥）</option>
+            <option value="1.25" ${cfg.zhihuishuPlaybackRate === 1.25 ? 'selected' : ''}>1.25x</option>
+            <option value="1.5" ${cfg.zhihuishuPlaybackRate === 1.5 ? 'selected' : ''}>1.5x（平台官方支持的最快档）</option>
+          </select>
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            仅列出智慧树播放器自带的三档，其它倍速会被忽略回退到 1.0x。
+            注意：平台支持该倍速播放，不代表学时按该倍速折算——首次使用建议先刷一节，
+            确认课程进度与学时正常记录后再继续。
+          </div>
+        </div>
+
         <div style="margin-top: 16px; margin-bottom: 6px;">
           <button type="button" class="kasa-btn-save" id="btn-save-config">保存设置</button>
         </div>
@@ -625,6 +656,30 @@ export class FloatingCard extends HTMLElement {
       store.updateConfig({ captchaWaitGiveUpMs: safeMins * 60 * 1000 });
     });
 
+    const allowHiddenSwitchCheck = tabContent.querySelector('#cfg-allow-hidden-switch') as HTMLInputElement | null;
+    allowHiddenSwitchCheck?.addEventListener('change', () => {
+      store.updateConfig({ allowHiddenTabSwitch: allowHiddenSwitchCheck.checked });
+      store.addLog(
+        allowHiddenSwitchCheck.checked
+          ? '已允许后台切集：页面在后台时也会继续操作（注意后台点击更易触发风控）'
+          : '已关闭后台切集：页面在后台时将暂停切集并等待恢复可见',
+        allowHiddenSwitchCheck.checked ? 'warning' : 'info'
+      );
+    });
+
+    const zhsRateSelect = tabContent.querySelector('#cfg-zhs-playback-rate') as HTMLSelectElement | null;
+    zhsRateSelect?.addEventListener('change', () => {
+      const rate = Number(zhsRateSelect.value);
+      const safeRate = [1, 1.25, 1.5].includes(rate) ? rate : 1;
+      store.updateConfig({ zhihuishuPlaybackRate: safeRate });
+      store.addLog(
+        safeRate === 1
+          ? '智慧树播放倍速已设为 1.0x 原速'
+          : `智慧树播放倍速已设为 ${safeRate}x（建议先刷一节确认学时记录正常）`,
+        safeRate === 1 ? 'info' : 'warning'
+      );
+    });
+
     const providerSelect = tabContent.querySelector('#cfg-provider') as HTMLSelectElement | null;
     providerSelect?.addEventListener('change', () => {
       const provider = providerSelect.value as AppConfig['aiProvider'];
@@ -750,6 +805,11 @@ export class FloatingCard extends HTMLElement {
 
       const captchaAutoSolve =
         captchaAutoSolveCheck ? captchaAutoSolveCheck.checked : Boolean(store.config.captchaAutoSolve);
+      const allowHiddenTabSwitch = allowHiddenSwitchCheck
+        ? allowHiddenSwitchCheck.checked
+        : Boolean(store.config.allowHiddenTabSwitch);
+      const zhsRateRaw = zhsRateSelect ? Number(zhsRateSelect.value) : Number(store.config.zhihuishuPlaybackRate);
+      const zhihuishuPlaybackRate = [1, 1.25, 1.5].includes(zhsRateRaw) ? zhsRateRaw : 1;
       const waitMinsRaw = Number(captchaWaitMinsInput?.value ?? '');
       const captchaWaitGiveUpMs = Number.isFinite(waitMinsRaw) && waitMinsRaw > 0
         ? Math.min(120, Math.max(1, Math.round(waitMinsRaw))) * 60 * 1000
@@ -765,7 +825,9 @@ export class FloatingCard extends HTMLElement {
         reasoningEffort: reasoning,
         enabledQuestionTypes,
         captchaAutoSolve,
-        captchaWaitGiveUpMs
+        captchaWaitGiveUpMs,
+        allowHiddenTabSwitch,
+        zhihuishuPlaybackRate
       });
 
       store.addLog('AI 配置已成功保存！', 'success');
