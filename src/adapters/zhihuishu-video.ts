@@ -15,7 +15,7 @@ import {
   isRealBrowserDom
 } from '../core/human-input';
 import { awaitSideEffectSlot, resetPacingState } from '../core/pacing';
-import { switchToLowestQuality } from '../core/video-quality';
+import { scheduleLowestQualitySwitch } from '../core/video-quality';
 import { IframeContext, Question } from '../types';
 import { queryAiAnswer } from './ai-solver/client';
 import {
@@ -2697,6 +2697,23 @@ export const playZhihuishuVideoTask = async (
     };
 
     const hostWin: any = (doc as any)?.defaultView || (typeof window !== 'undefined' ? window : null);
+    let cancelQualitySwitch: (() => void) | null = null;
+    const triggerLowestQuality = (vid: HTMLVideoElement | null) => {
+      if (!vid) return;
+      try {
+        cancelQualitySwitch?.();
+        cancelQualitySwitch = scheduleLowestQualitySwitch(vid, {
+          signal: context.signal,
+          onSwitched: (q) => {
+            recordZhihuishuFlightEvent(
+              '已切换最低画质',
+              `engine=${q.engine ?? '?'} label=${q.label ?? q.height ?? '?'} 档数=${q.levelCount}`,
+              doc
+            );
+          }
+        });
+      } catch {}
+    };
     let unloadRecorded = false;
     const onPageUnload = () => {
       if (unloadRecorded) return;
@@ -2711,6 +2728,10 @@ export const playZhihuishuVideoTask = async (
 
     const cleanup = () => {
       clearInterval(checkInterval);
+      try {
+        cancelQualitySwitch?.();
+      } catch {}
+      cancelQualitySwitch = null;
       restoreCaptchaTitle();
       detachVideoListeners(videoElement);
       context.signal.removeEventListener('abort', onAbort);
@@ -3174,6 +3195,7 @@ export const playZhihuishuVideoTask = async (
               videoElement.addEventListener('pause', onPause);
               videoElement.addEventListener('ended', onEnded);
             } catch {}
+            triggerLowestQuality(videoElement);
             store.addLog('[切集重绑] 检测到播放器节点已更换，已重新绑定监听', 'info');
           }
         }
@@ -3295,17 +3317,8 @@ export const playZhihuishuVideoTask = async (
             startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
             lessonStartedAt = Date.now();
 
-            // 每节开始播放时切到最低画质：降低带宽占用，也减少卡顿导致的暂停
-            try {
-              const q = switchToLowestQuality(videoElement);
-              if (q.ok) {
-                recordZhihuishuFlightEvent(
-                  '已切换最低画质',
-                  `height=${q.height ?? '?'} 档数=${q.levelCount}`,
-                  doc
-                );
-              }
-            } catch {}
+            // 每节开始播放时调度切到最低画质（含 m3u8 就绪后异步补检）：降低带宽占用，减少卡顿暂停
+            triggerLowestQuality(videoElement);
             try {
               // Strictly enforce 1.0x original playback rate and muted autoplay
               videoElement.playbackRate = 1.0;

@@ -3786,67 +3786,115 @@ input:checked + .toggle-slider:before {
 		return `isTrusted=${s.isTrusted} 坐标=(${s.clientX},${s.clientY}) 事件链=${s.hadPointerChain ? "完整" : "缺失"} 按压=${press} 后台=${s.pageHidden} 目标=${s.targetDesc}`;
 	};
 	var formatLastClickSample = () => formatClickSample(scriptClickSample);
-	var switchedVideos = new WeakSet();
+	var switchedVideoSrcMap = new WeakMap();
 	var lastFailureLogged = "";
-	var getVideojs = (el) => {
+	var unwrapObj = (obj) => {
+		try {
+			if (obj && typeof obj === "object" && "wrappedJSObject" in obj && obj.wrappedJSObject) return obj.wrappedJSObject;
+		} catch {}
+		return obj;
+	};
+	var getVideoSrcKey = (el) => {
+		try {
+			return (el.currentSrc || el.src || "").trim() || "__default__";
+		} catch {
+			return "__default__";
+		}
+	};
+	var getVideojsCandidates = (el) => {
+		const list = [];
+		const push = (v) => {
+			const raw = unwrapObj(v);
+			if (raw && !list.includes(raw)) list.push(raw);
+		};
+		try {
+			if (typeof unsafeWindow !== "undefined" && unsafeWindow) {
+				push(unsafeWindow.videojs);
+				push(unwrapObj(unsafeWindow)?.videojs);
+			}
+		} catch {}
 		try {
 			const win = el?.ownerDocument?.defaultView;
-			if (win && win.videojs) return win.videojs;
+			if (win) {
+				push(win.videojs);
+				push(unwrapObj(win)?.videojs);
+			}
 		} catch {}
 		try {
-			const g = globalThis;
-			if (g?.videojs) return g.videojs;
+			push(globalThis?.videojs);
 		} catch {}
-		return null;
-	};
-	var getHlsInstance = (player) => {
-		let tech = null;
-		try {
-			tech = typeof player?.tech === "function" ? player.tech(true) : player?.tech;
-		} catch {
-			tech = null;
-		}
-		try {
-			const hls = tech?.hls || tech?.vhs || null;
-			if (hls) return hls;
-		} catch {}
-		try {
-			const hls = player?.hls || player?.vhs || null;
-			if (hls) return hls;
-		} catch {}
-		return null;
+		return list;
 	};
 	var getPlayerCandidates = (el) => {
 		const list = [];
 		const push = (p) => {
-			if (p && !list.includes(p)) list.push(p);
+			const raw = unwrapObj(p);
+			if (raw && !list.includes(raw)) list.push(raw);
 		};
+		const rawEl = unwrapObj(el);
 		try {
-			const vjs = getVideojs(el);
-			if (vjs) {
-				try {
-					if (typeof vjs.getPlayer === "function") {
-						push(vjs.getPlayer("vjs_container"));
-						push(vjs.getPlayer());
-					}
-				} catch {}
-				try {
-					const players = vjs.players;
-					if (players && typeof players === "object") for (const k of Object.keys(players)) push(players[k]);
-				} catch {}
-			}
+			push(rawEl?.player);
 		} catch {}
 		try {
-			push(el.player);
+			push(el?.player);
+		} catch {}
+		const elId = (() => {
+			try {
+				return (el.id || "").trim();
+			} catch {
+				return "";
+			}
+		})();
+		const vjsList = getVideojsCandidates(el);
+		for (const vjs of vjsList) {
+			try {
+				if (typeof vjs.getPlayer === "function") {
+					if (elId) push(vjs.getPlayer(elId));
+					push(vjs.getPlayer(rawEl));
+					push(vjs.getPlayer("vjs_container"));
+					push(vjs.getPlayer("video"));
+					push(vjs.getPlayer());
+				}
+			} catch {}
+			try {
+				const players = vjs.players;
+				if (players && typeof players === "object") {
+					const allPlayers = Object.keys(players).map((k) => unwrapObj(players[k])).filter(Boolean);
+					for (const p of allPlayers) try {
+						const pEl = typeof p.el === "function" ? p.el() : p.el;
+						if (pEl && (pEl === rawEl || pEl === el || pEl.contains?.(el) || pEl.contains?.(rawEl))) push(p);
+					} catch {}
+					for (const p of allPlayers) push(p);
+				}
+			} catch {}
+		}
+		try {
+			if (rawEl?.hls) push({ hls: rawEl.hls });
 		} catch {}
 		return list;
 	};
+	var getTech = (player) => {
+		try {
+			return unwrapObj(typeof player?.tech === "function" ? player.tech(true) : player?.tech) || null;
+		} catch {
+			return null;
+		}
+	};
+	var getHlsInstance = (player) => {
+		const tech = getTech(player);
+		try {
+			const hls = unwrapObj(tech?.hls || tech?.vhs || player?.hls || player?.vhs || null);
+			if (hls) return hls;
+		} catch {}
+		return null;
+	};
 	var pickLowestLevel = (levels) => {
 		let best = null;
-		for (let i = 0; i < levels.length; i++) {
+		const len = Number(levels?.length) || 0;
+		for (let i = 0; i < len; i++) {
 			const lv = levels[i] || {};
 			const height = Number(lv.height) || 0;
-			const bitrate = Number(lv.bitrate) || 0;
+			const bitrate = Number(lv.bitrate ?? lv.bandwidth) || 0;
 			const score = height > 0 ? height : bitrate;
 			if (score <= 0) continue;
 			if (!best || score < best.score) best = {
@@ -3860,24 +3908,167 @@ input:checked + .toggle-slider:before {
 			height: best.height
 		} : null;
 	};
-	var switchToLowestQuality = (videoEl) => {
+	var pickLowestResolutionLabel = (groupedSrc) => {
+		const entries = Object.keys(groupedSrc || {}).filter(Boolean);
+		if (entries.length <= 1) return null;
+		const rankLabel = (raw) => {
+			const s = raw.toLowerCase().replace(/\s+/g, "");
+			if (/流畅|省流|极速|低清|ld/.test(s)) return 10;
+			if (/标清|普通|sd/.test(s)) return 20;
+			const pMatch = s.match(/(\d{3,4})p/);
+			if (pMatch) return 100 + Number(pMatch[1]);
+			if (/^\d{3,4}$/.test(s)) return 100 + Number(s);
+			if (/高清|hd/.test(s)) return 900;
+			if (/超清|蓝光|原画|fhd|uhd|4k/.test(s)) return 1e3;
+			return 500;
+		};
+		let bestLabel = null;
+		let bestRank = Infinity;
+		for (const label of entries) {
+			const r = rankLabel(label);
+			if (r < bestRank) {
+				bestRank = r;
+				bestLabel = label;
+			}
+		}
+		return bestLabel;
+	};
+	var trySwitchViaHlsJs = (player) => {
+		const hls = getHlsInstance(player);
+		if (!hls) return null;
+		let levels = [];
+		try {
+			levels = Array.isArray(hls.levels) ? hls.levels : [];
+		} catch {
+			levels = [];
+		}
+		if (levels.length === 0) return null;
+		const lowest = pickLowestLevel(levels);
+		if (!lowest) return null;
+		let applied = false;
+		try {
+			try {
+				hls.autoLevelEnabled = false;
+			} catch {}
+			hls.currentLevel = lowest.index;
+			applied = true;
+		} catch {
+			applied = false;
+		}
+		if (!applied) try {
+			if (typeof hls.loadLevel === "number") {
+				hls.loadLevel = lowest.index;
+				applied = true;
+			}
+		} catch {}
+		if (!applied) return null;
+		const label = lowest.height ? `${lowest.height}P` : `第 ${lowest.index + 1} 档`;
+		return {
+			ok: true,
+			height: lowest.height,
+			levelCount: levels.length,
+			engine: "hls",
+			label
+		};
+	};
+	var trySwitchViaQualityLevels = (player) => {
+		if (typeof player?.qualityLevels !== "function") return null;
+		let ql = null;
+		try {
+			ql = unwrapObj(player.qualityLevels());
+		} catch {
+			ql = null;
+		}
+		const len = Number(ql?.length) || 0;
+		if (len === 0) return null;
+		const lowest = pickLowestLevel(ql);
+		if (!lowest) return null;
+		try {
+			for (let i = 0; i < len; i++) if (ql[i] && "enabled" in ql[i]) ql[i].enabled = i === lowest.index;
+			const label = lowest.height ? `${lowest.height}P` : `第 ${lowest.index + 1} 档`;
+			return {
+				ok: true,
+				height: lowest.height,
+				levelCount: len,
+				engine: "qualityLevels",
+				label
+			};
+		} catch {
+			return null;
+		}
+	};
+	var trySwitchViaVhsRepresentations = (player) => {
+		const vhs = unwrapObj(getTech(player)?.vhs || player?.vhs || null);
+		if (!vhs || typeof vhs.representations !== "function") return null;
+		let reps = [];
+		try {
+			const raw = vhs.representations();
+			reps = Array.isArray(raw) ? raw : [];
+		} catch {
+			reps = [];
+		}
+		if (reps.length === 0) return null;
+		const lowest = pickLowestLevel(reps);
+		if (!lowest) return null;
+		try {
+			let toggled = false;
+			for (let i = 0; i < reps.length; i++) if (typeof reps[i]?.enabled === "function") {
+				reps[i].enabled(i === lowest.index);
+				toggled = true;
+			}
+			if (!toggled) return null;
+			const label = lowest.height ? `${lowest.height}P` : `第 ${lowest.index + 1} 档`;
+			return {
+				ok: true,
+				height: lowest.height,
+				levelCount: reps.length,
+				engine: "vhsRepresentations",
+				label
+			};
+		} catch {
+			return null;
+		}
+	};
+	var trySwitchViaResolutionSwitcher = (player) => {
+		if (typeof player?.currentResolution !== "function") return null;
+		try {
+			const grouped = player?.groupedSrc?.label;
+			if (!grouped || typeof grouped !== "object") return null;
+			const lowestLabel = pickLowestResolutionLabel(grouped);
+			if (!lowestLabel) return null;
+			if (player.currentResolution()?.label !== lowestLabel) player.currentResolution(lowestLabel);
+			const numMatch = lowestLabel.match(/(\d{3,4})/);
+			return {
+				ok: true,
+				height: numMatch ? Number(numMatch[1]) : null,
+				levelCount: Object.keys(grouped).length,
+				engine: "resolutionSwitcher",
+				label: lowestLabel
+			};
+		} catch {
+			return null;
+		}
+	};
+	var switchToLowestQuality = (videoEl, options = {}) => {
 		const empty = {
 			ok: false,
 			height: null,
-			levelCount: 0
+			levelCount: 0,
+			engine: "none"
 		};
-		if (!videoEl || !isRealBrowserDom(videoEl)) return {
+		if (!videoEl || !options.forceInTest && !isRealBrowserDom(videoEl)) return {
 			...empty,
 			reason: "非真实浏览器环境"
 		};
-		if (switchedVideos.has(videoEl)) return {
+		const srcKey = getVideoSrcKey(videoEl);
+		if (switchedVideoSrcMap.get(videoEl) === srcKey) return {
 			...empty,
 			reason: "本节已处理过"
 		};
 		const players = getPlayerCandidates(videoEl);
 		if (players.length === 0) {
 			const reason = "未取得播放器实例";
-			if (lastFailureLogged !== reason) {
+			if (!options.silentFailureLog && lastFailureLogged !== reason) {
 				lastFailureLogged = reason;
 				store.addLog(`[画质] ${reason}，已跳过自动切换`, "info");
 			}
@@ -3887,58 +4078,16 @@ input:checked + .toggle-slider:before {
 			};
 		}
 		for (const player of players) {
-			const hls = getHlsInstance(player);
-			if (!hls) continue;
-			let levels = [];
-			try {
-				levels = Array.isArray(hls.levels) ? hls.levels : [];
-			} catch {
-				levels = [];
-			}
-			if (levels.length === 0) continue;
-			const lowest = pickLowestLevel(levels);
-			if (!lowest) return {
-				ok: false,
-				height: null,
-				levelCount: levels.length,
-				reason: "码率列表无可比信息"
-			};
-			let applied = false;
-			try {
-				try {
-					hls.autoLevelEnabled = false;
-				} catch {}
-				hls.currentLevel = lowest.index;
-				applied = true;
-			} catch {
-				applied = false;
-			}
-			if (!applied) try {
-				if (typeof hls.loadLevel === "number") {
-					hls.loadLevel = lowest.index;
-					applied = true;
-				}
-			} catch {}
-			if (applied) {
-				switchedVideos.add(videoEl);
+			const res = trySwitchViaHlsJs(player) || trySwitchViaQualityLevels(player) || trySwitchViaVhsRepresentations(player) || trySwitchViaResolutionSwitcher(player);
+			if (res && res.ok) {
+				switchedVideoSrcMap.set(videoEl, srcKey);
 				lastFailureLogged = "";
-				const label = lowest.height ? `${lowest.height}P` : `第 ${lowest.index + 1} 档`;
-				store.addLog(`[画质] 已切换至最低画质（${label}，共 ${levels.length} 档可选）`, "success");
-				return {
-					ok: true,
-					height: lowest.height,
-					levelCount: levels.length
-				};
+				store.addLog(`[画质] 已切换至最低画质（${res.label || "最低档"}，共 ${res.levelCount} 档，内核=${res.engine}）`, "success");
+				return res;
 			}
-			return {
-				ok: false,
-				height: lowest.height,
-				levelCount: levels.length,
-				reason: "设置码率失败"
-			};
 		}
 		const reason = "未取得码率列表";
-		if (lastFailureLogged !== reason) {
+		if (!options.silentFailureLog && lastFailureLogged !== reason) {
 			lastFailureLogged = reason;
 			store.addLog(`[画质] ${reason}，已跳过自动切换`, "info");
 		}
@@ -3947,6 +4096,63 @@ input:checked + .toggle-slider:before {
 			reason
 		};
 	};
+	var scheduleLowestQualitySwitch = (videoEl, options = {}) => {
+		if (!videoEl || !options.forceInTest && !isRealBrowserDom(videoEl)) return () => {};
+		if (options.signal?.aborted) return () => {};
+		let done = false;
+		const timers = [];
+		const cleanup = () => {
+			if (done) return;
+			done = true;
+			for (const t of timers) clearTimeout(t);
+			timers.length = 0;
+			try {
+				videoEl.removeEventListener?.("loadedmetadata", onMediaReady);
+				videoEl.removeEventListener?.("playing", onMediaReady);
+			} catch {}
+			try {
+				options.signal?.removeEventListener?.("abort", cleanup);
+			} catch {}
+		};
+		const attempt = (isFinal) => {
+			if (done || options.signal?.aborted) {
+				cleanup();
+				return true;
+			}
+			const res = switchToLowestQuality(videoEl, {
+				forceInTest: options.forceInTest,
+				silentFailureLog: !isFinal
+			});
+			if (res.ok || res.reason === "本节已处理过") {
+				if (res.ok) try {
+					options.onSwitched?.(res);
+				} catch {}
+				cleanup();
+				return true;
+			}
+			return false;
+		};
+		const onMediaReady = () => {
+			attempt(false);
+		};
+		if (attempt(false)) return () => {};
+		try {
+			videoEl.addEventListener?.("loadedmetadata", onMediaReady, { once: true });
+			videoEl.addEventListener?.("playing", onMediaReady, { once: true });
+		} catch {}
+		try {
+			options.signal?.addEventListener?.("abort", cleanup, { once: true });
+		} catch {}
+		const retryDelays = options.retryDelaysMs ?? [1500, 4e3];
+		retryDelays.forEach((delay, idx) => {
+			const isFinal = idx === retryDelays.length - 1;
+			const t = globalThis.setTimeout(() => {
+				if (!attempt(isFinal) && isFinal) cleanup();
+			}, delay);
+			timers.push(t);
+		});
+		return cleanup;
+	};
 	var playMediaTask = async (mediaType, iframe, iframeDocument, context) => {
 		return new Promise((resolve, reject) => {
 			store.addLog(`发现一个${mediaType === "video" ? "视频" : "音频"}任务点，正在初始化`, "info");
@@ -3954,6 +4160,7 @@ input:checked + .toggle-slider:before {
 			let isStarted = false;
 			let mediaElement = null;
 			let checkInterval;
+			let cancelQualitySwitch = null;
 			const formatTime = (secs) => {
 				if (!secs || isNaN(secs)) return "00:00";
 				return `${Math.floor(secs / 60).toString().padStart(2, "0")}:${Math.floor(secs % 60).toString().padStart(2, "0")}`;
@@ -3973,6 +4180,10 @@ input:checked + .toggle-slider:before {
 			};
 			const cleanup = () => {
 				clearInterval(checkInterval);
+				try {
+					cancelQualitySwitch?.();
+				} catch {}
+				cancelQualitySwitch = null;
 				if (mediaElement) {
 					mediaElement.removeEventListener("timeupdate", onTimeUpdate);
 					mediaElement.removeEventListener("pause", onPause);
@@ -4040,7 +4251,10 @@ input:checked + .toggle-slider:before {
 							mediaElement.playbackRate = 1;
 							mediaElement.muted = true;
 							try {
-								switchToLowestQuality(mediaElement);
+								if (mediaType === "video") {
+									cancelQualitySwitch?.();
+									cancelQualitySwitch = scheduleLowestQualitySwitch(mediaElement, { signal: context.signal });
+								}
 							} catch {}
 							store.addLog("启动 1.0x 原速静音播放，已就绪", "info");
 							await mediaElement.play();
@@ -29898,6 +30112,19 @@ input:checked + .toggle-slider:before {
 				vid.removeEventListener("ended", onEnded);
 			};
 			const hostWin = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+			let cancelQualitySwitch = null;
+			const triggerLowestQuality = (vid) => {
+				if (!vid) return;
+				try {
+					cancelQualitySwitch?.();
+					cancelQualitySwitch = scheduleLowestQualitySwitch(vid, {
+						signal: context.signal,
+						onSwitched: (q) => {
+							recordZhihuishuFlightEvent("已切换最低画质", `engine=${q.engine ?? "?"} label=${q.label ?? q.height ?? "?"} 档数=${q.levelCount}`, doc);
+						}
+					});
+				} catch {}
+			};
 			let unloadRecorded = false;
 			const onPageUnload = () => {
 				if (unloadRecorded) return;
@@ -29911,6 +30138,10 @@ input:checked + .toggle-slider:before {
 			recordZhihuishuFlightEvent("初始化智慧树视频挂机", getLessonTitle(), doc);
 			const cleanup = () => {
 				clearInterval(checkInterval);
+				try {
+					cancelQualitySwitch?.();
+				} catch {}
+				cancelQualitySwitch = null;
 				restoreCaptchaTitle();
 				detachVideoListeners(videoElement);
 				context.signal.removeEventListener("abort", onAbort);
@@ -30175,6 +30406,7 @@ input:checked + .toggle-slider:before {
 								videoElement.addEventListener("pause", onPause);
 								videoElement.addEventListener("ended", onEnded);
 							} catch {}
+							triggerLowestQuality(videoElement);
 							store.addLog("[切集重绑] 检测到播放器节点已更换，已重新绑定监听", "info");
 						}
 					}
@@ -30252,10 +30484,7 @@ input:checked + .toggle-slider:before {
 							startedActiveEl = findCurrentZhihuishuPlayElement(doc);
 							startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
 							lessonStartedAt = Date.now();
-							try {
-								const q = switchToLowestQuality(videoElement);
-								if (q.ok) recordZhihuishuFlightEvent("已切换最低画质", `height=${q.height ?? "?"} 档数=${q.levelCount}`, doc);
-							} catch {}
+							triggerLowestQuality(videoElement);
 							try {
 								videoElement.playbackRate = 1;
 								videoElement.muted = true;
