@@ -3396,6 +3396,536 @@ input:checked + .toggle-slider:before {
 		scrollDown();
 		store.addLog("文档阅读完成", "success");
 	};
+	var randBetween = (min, max) => min + Math.random() * (max - min);
+	var getWindowOf = (el) => {
+		try {
+			const win = el?.ownerDocument?.defaultView;
+			if (win && typeof win.MouseEvent === "function") return win;
+		} catch {}
+		try {
+			if (typeof window !== "undefined" && typeof window.MouseEvent === "function") return window;
+		} catch {}
+		return null;
+	};
+	var getMouseEventCtor = (el) => {
+		const win = getWindowOf(el);
+		if (win?.MouseEvent) return win.MouseEvent;
+		try {
+			if (typeof MouseEvent === "function") return MouseEvent;
+		} catch {}
+		return null;
+	};
+	var getPointerEventCtor = (el) => {
+		const win = getWindowOf(el);
+		if (win && typeof win.PointerEvent === "function") return win.PointerEvent;
+		return null;
+	};
+	var isRealBrowserDom = (el) => {
+		if (typeof document === "undefined") return false;
+		if (!getMouseEventCtor(el)) return false;
+		if (el && el.ownerDocument) return true;
+		return typeof document !== "undefined";
+	};
+	var canDispatch = (el) => !!el && typeof el.dispatchEvent === "function" && typeof el.getBoundingClientRect === "function";
+	var safeRect = (el) => {
+		try {
+			const rect = el.getBoundingClientRect();
+			if (!rect) return null;
+			if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return null;
+			return rect;
+		} catch {
+			return null;
+		}
+	};
+	var buildInit = (el, type, x, y, buttons) => {
+		const view = getWindowOf(el);
+		const init = {
+			bubbles: true,
+			cancelable: true,
+			composed: true,
+			detail: type === "click" || type === "mousedown" || type === "mouseup" ? 1 : 0,
+			screenX: x,
+			screenY: y,
+			clientX: x,
+			clientY: y,
+			button: 0,
+			buttons,
+			altKey: false,
+			ctrlKey: false,
+			shiftKey: false,
+			metaKey: false
+		};
+		if (view) init.view = view;
+		if (type.startsWith("pointer")) {
+			init.pointerId = 1;
+			init.pointerType = "mouse";
+			init.isPrimary = true;
+			init.width = 1;
+			init.height = 1;
+			init.pressure = buttons === 1 ? .5 : 0;
+		}
+		return init;
+	};
+	var describeDomEnvironment = (el) => {
+		const parts = [];
+		try {
+			const ownerDoc = el?.ownerDocument;
+			parts.push(`el=${el ? el.tagName || "EL" : "null"}`);
+			parts.push(`ownerDoc=${ownerDoc ? "yes" : "no"}`);
+			try {
+				parts.push(`同文档=${ownerDoc === (typeof document !== "undefined" ? document : null) ? "yes" : "no"}`);
+			} catch {
+				parts.push("同文档=?");
+			}
+			try {
+				const root = el?.getRootNode?.();
+				parts.push(`根=${root === ownerDoc ? "document" : root ? "shadow" : "?"}`);
+			} catch {
+				parts.push("根=?");
+			}
+			let dw = null;
+			try {
+				dw = ownerDoc?.defaultView ?? null;
+			} catch (e) {
+				parts.push("defaultView=跨域拦截");
+			}
+			parts.push(`defaultView=${dw ? "yes" : "no"}`);
+			parts.push(`win.MouseEvent=${typeof dw?.MouseEvent === "function" ? "yes" : "no"}`);
+		} catch {
+			parts.push("el探测异常");
+		}
+		try {
+			parts.push(`doc=${typeof document !== "undefined" ? "yes" : "no"}`);
+		} catch {
+			parts.push("doc=异常");
+		}
+		try {
+			let bareMe = "no";
+			try {
+				bareMe = typeof MouseEvent === "function" ? "yes" : "no";
+			} catch {
+				bareMe = "TDZ/不可见";
+			}
+			parts.push(`裸MouseEvent=${bareMe}`);
+		} catch {}
+		try {
+			parts.push(`可派发=${el && typeof el.dispatchEvent === "function" ? "yes" : "no"}`);
+		} catch {}
+		parts.push(`判定=${isRealBrowserDom(el) ? "拟真链路" : "降级click"}`);
+		return parts.join(" ");
+	};
+	var diagnoseClickTarget = async (el) => {
+		if (!el) return "target=null";
+		const parts = [];
+		try {
+			parts.push(`tag=${(el.tagName || "?").toUpperCase()}`);
+			const cls = String(el.className || "").trim().replace(/\s+/g, ".").slice(0, 40);
+			if (cls) parts.push(`cls=${cls}`);
+		} catch {}
+		try {
+			parts.push(`有onclick=${typeof el.onclick === "function" ? "yes" : "no"}`);
+		} catch {}
+		try {
+			parts.push(`有__vue=${el.__vue__ ? "yes" : "no"}`);
+		} catch {}
+		try {
+			parts.push(`可聚焦=${typeof el.focus === "function" ? "yes" : "no"}`);
+		} catch {}
+		try {
+			const r = el.getBoundingClientRect?.();
+			parts.push(`矩形=${r ? `${Math.round(r.width)}x${Math.round(r.height)}` : "no"}`);
+		} catch {
+			parts.push("矩形=异常");
+		}
+		try {
+			const Ctor = getMouseEventCtor(el);
+			if (!Ctor) parts.push("构造器=缺失");
+			else {
+				new Ctor("click", {
+					bubbles: true,
+					cancelable: true,
+					composed: true
+				});
+				parts.push("可构造click=yes");
+			}
+		} catch (e) {
+			parts.push(`构造异常=${String(e).slice(0, 40)}`);
+		}
+		return parts.join(" ");
+	};
+	var lastClickMode = "none";
+	var lastFallbackReason = "";
+	var lastDispatchError = "";
+	var getLastClickMode = () => lastClickMode;
+	var getLastFallbackReason = () => lastFallbackReason;
+	var dispatchMouse = (el, type, init) => {
+		try {
+			const EventCtor = type.startsWith("pointer") && getPointerEventCtor(el) ? getPointerEventCtor(el) : getMouseEventCtor(el);
+			if (!EventCtor) {
+				lastDispatchError = `无构造器(type=${type})`;
+				return false;
+			}
+			el.dispatchEvent(new EventCtor(type, init));
+			return true;
+		} catch (err) {
+			lastDispatchError = `${type}: ${String(err).slice(0, 80)}`;
+			return false;
+		}
+	};
+	var clickLikeHuman = async (el, options = {}) => {
+		if (!el) return false;
+		if (!isRealBrowserDom(el) || !canDispatch(el)) {
+			lastClickMode = "fallback-nodom";
+			lastFallbackReason = !isRealBrowserDom(el) ? `环境判定失败(ownerDoc=${el?.ownerDocument ? "yes" : "no"}, ctor=${getMouseEventCtor(el) ? "yes" : "no"})` : "元素不可派发事件";
+			scriptClickSample = {
+				ts: Date.now(),
+				isTrusted: false,
+				clientX: 0,
+				clientY: 0,
+				hadPointerChain: false,
+				pressDurationMs: null,
+				pageHidden: false,
+				targetDesc: `${describeEl(el)}(降级:非可派发环境)`
+			};
+			try {
+				el.click?.();
+			} catch {
+				return false;
+			}
+			return false;
+		}
+		const signal = options.signal;
+		if (signal?.aborted) return false;
+		const [stepMin, stepMax] = options.stepDelayMs ?? [6, 30];
+		const [holdMin, holdMax] = options.holdDelayMs ?? [70, 160];
+		const [approachMin, approachMax] = options.approachDelayMs ?? [90, 260];
+		if (options.scrollIntoView !== false) {
+			try {
+				el.scrollIntoView?.({
+					block: "center",
+					behavior: "smooth"
+				});
+			} catch {
+				try {
+					el.scrollIntoView?.();
+				} catch {}
+			}
+			try {
+				await sleep(randBetween(approachMin, approachMax), signal);
+			} catch {
+				return false;
+			}
+		}
+		const rect = safeRect(el);
+		if (!rect || rect.width <= 0 || rect.height <= 0) {
+			lastClickMode = "fallback-norect";
+			const r = rect ? `${Math.round(rect.width)}x${Math.round(rect.height)}` : "null";
+			scriptClickSample = {
+				ts: Date.now(),
+				isTrusted: false,
+				clientX: rect ? Math.round(rect.left) : 0,
+				clientY: rect ? Math.round(rect.top) : 0,
+				hadPointerChain: false,
+				pressDurationMs: null,
+				pageHidden: isPageHidden(el?.ownerDocument),
+				targetDesc: `${describeEl(el)}(降级:无有效几何 矩形=${r})`
+			};
+			try {
+				el.click?.();
+			} catch {
+				return false;
+			}
+			return false;
+		}
+		const x = Math.round(rect.left + rect.width * randBetween(.2, .8));
+		const y = Math.round(rect.top + rect.height * randBetween(.2, .8));
+		const chain = [
+			{
+				type: "pointerover",
+				buttons: 0
+			},
+			{
+				type: "pointerenter",
+				buttons: 0
+			},
+			{
+				type: "mouseover",
+				buttons: 0
+			},
+			{
+				type: "mousemove",
+				buttons: 0
+			},
+			{
+				type: "pointerdown",
+				buttons: 1
+			},
+			{
+				type: "mousedown",
+				buttons: 1
+			}
+		];
+		let dispatchedCount = 0;
+		for (const step of chain) {
+			if (signal?.aborted) return false;
+			if (dispatchMouse(el, step.type, buildInit(el, step.type, x, y, step.buttons))) dispatchedCount++;
+			try {
+				await sleep(randBetween(stepMin, stepMax), signal);
+			} catch {
+				return false;
+			}
+		}
+		if (dispatchedCount === 0) {
+			lastClickMode = "fallback-nodom";
+			lastFallbackReason = `事件链全部派发失败(${lastDispatchError || "未知"})`;
+			try {
+				el.click?.();
+			} catch {
+				return false;
+			}
+			return false;
+		}
+		try {
+			await sleep(randBetween(holdMin, holdMax), signal);
+		} catch {
+			return false;
+		}
+		dispatchMouse(el, "pointerup", buildInit(el, "pointerup", x, y, 0));
+		dispatchMouse(el, "mouseup", buildInit(el, "mouseup", x, y, 0));
+		scriptClickSample = {
+			ts: Date.now(),
+			isTrusted: false,
+			clientX: x,
+			clientY: y,
+			hadPointerChain: true,
+			pressDurationMs: Math.round(randBetween(holdMin, holdMax)),
+			pageHidden: isPageHidden(el?.ownerDocument),
+			targetDesc: describeEl(el)
+		};
+		syntheticClickDepth++;
+		try {
+			dispatchMouse(el, "click", buildInit(el, "click", x, y, 0));
+		} finally {
+			syntheticClickDepth--;
+		}
+		if (options.verify) {
+			try {
+				await sleep(options.verifyDelayMs ?? 60, signal);
+			} catch {
+				return true;
+			}
+			let ok = false;
+			try {
+				ok = options.verify();
+			} catch {
+				ok = false;
+			}
+			if (!ok) {
+				lastClickMode = "fallback-verify";
+				try {
+					el.click?.();
+				} catch {}
+				return true;
+			}
+		}
+		lastClickMode = "human";
+		return true;
+	};
+	var clickWithVerify = async (el, options) => {
+		if (!el) return "none";
+		const signal = options.signal;
+		const check = () => {
+			try {
+				return options.verify();
+			} catch {
+				return false;
+			}
+		};
+		const waitCheck = async (ms) => {
+			try {
+				await sleep(ms, signal);
+			} catch {
+				return;
+			}
+		};
+		if (!isRealBrowserDom(el)) {
+			await clickLikeHuman(el, {
+				...options,
+				verify: void 0
+			});
+			return lastClickMode === "human" ? "human" : "none";
+		}
+		await clickLikeHuman(el, {
+			...options,
+			verify: void 0
+		});
+		const modeAfterHuman = lastClickMode;
+		await waitCheck(options.checkDelayMs ?? 120);
+		if (check()) return modeAfterHuman === "human" ? "human" : "human-then-native";
+		if (options.allowNativeFallback === false) return modeAfterHuman === "human" ? "human" : "none";
+		const maxAttempts = Math.max(1, options.maxNativeAttempts ?? 2);
+		for (let attempt = 0; attempt < maxAttempts; attempt++) {
+			lastClickMode = "fallback-verify";
+			try {
+				el.click?.();
+			} catch {}
+			await waitCheck(options.checkDelayMs ?? 120);
+			if (check()) return attempt === 0 ? "human-then-native" : "native";
+		}
+		return "native";
+	};
+	var clickLikeHumanSync = (el) => {
+		if (!el) return false;
+		if (!isRealBrowserDom(el) || !canDispatch(el)) {
+			try {
+				el.click?.();
+			} catch {
+				return false;
+			}
+			return false;
+		}
+		const rect = safeRect(el);
+		if (!rect || rect.width <= 0 || rect.height <= 0) {
+			try {
+				el.click?.();
+			} catch {
+				return false;
+			}
+			return false;
+		}
+		const x = Math.round(rect.left + rect.width * randBetween(.2, .8));
+		const y = Math.round(rect.top + rect.height * randBetween(.2, .8));
+		for (const step of [
+			{
+				type: "pointerover",
+				buttons: 0
+			},
+			{
+				type: "pointerenter",
+				buttons: 0
+			},
+			{
+				type: "mouseover",
+				buttons: 0
+			},
+			{
+				type: "mousemove",
+				buttons: 0
+			},
+			{
+				type: "pointerdown",
+				buttons: 1
+			},
+			{
+				type: "mousedown",
+				buttons: 1
+			},
+			{
+				type: "pointerup",
+				buttons: 0
+			},
+			{
+				type: "mouseup",
+				buttons: 0
+			},
+			{
+				type: "click",
+				buttons: 0
+			}
+		]) dispatchMouse(el, step.type, buildInit(el, step.type, x, y, step.buttons));
+		return true;
+	};
+	var isPageHidden = (doc) => {
+		if (typeof document === "undefined") return false;
+		const target = doc ?? document;
+		try {
+			if (typeof target.hidden === "boolean" && target.hidden) return true;
+			const state = target.visibilityState;
+			if (typeof state === "string" && state !== "visible") return true;
+		} catch {
+			return false;
+		}
+		return false;
+	};
+	var waitForPageVisible = async (signal, options = {}) => {
+		const timeoutMs = options.timeoutMs ?? 12e4;
+		const pollMs = options.pollMs ?? 500;
+		if (!isPageHidden(options.doc)) return true;
+		let waited = 0;
+		while (waited < timeoutMs) {
+			if (signal?.aborted) return false;
+			try {
+				await sleep(pollMs, signal);
+			} catch {
+				return false;
+			}
+			waited += pollMs;
+			if (!isPageHidden(options.doc)) return true;
+		}
+		return false;
+	};
+	var pendingMouseDown = null;
+	var syntheticClickDepth = 0;
+	var scriptClickSample = null;
+	var describeEl = (el) => {
+		if (!el) return "(null)";
+		const tag = String(el.tagName || "EL").toUpperCase();
+		const cls = String(el.className || "").trim().replace(/\s+/g, ".").slice(0, 40);
+		return `<${tag}${el.id ? `#${el.id}` : ""}${cls ? `.${cls}` : ""}>`;
+	};
+	var probedDocs = new WeakSet();
+	var installClickTrustProbe = (doc) => {
+		const target = doc ?? (typeof document !== "undefined" ? document : null);
+		if (!target || typeof target.addEventListener !== "function") return;
+		try {
+			if (probedDocs.has(target)) return;
+			probedDocs.add(target);
+		} catch {
+			return;
+		}
+		try {
+			target.addEventListener("visibilitychange", () => {
+				if (!isPageHidden(target));
+			}, { passive: true });
+			target.addEventListener("mousedown", (ev) => {
+				const me = ev;
+				pendingMouseDown = {
+					x: me.clientX,
+					y: me.clientY,
+					ts: Date.now()
+				};
+			}, {
+				capture: true,
+				passive: true
+			});
+			target.addEventListener("click", (ev) => {
+				const me = ev;
+				const down = pendingMouseDown;
+				const sameSpot = !!down && Math.abs(down.x - me.clientX) <= 4 && Math.abs(down.y - me.clientY) <= 4;
+				const sample = {
+					ts: Date.now(),
+					isTrusted: me.isTrusted === true,
+					clientX: me.clientX,
+					clientY: me.clientY,
+					hadPointerChain: sameSpot,
+					pressDurationMs: sameSpot && down ? Date.now() - down.ts : null,
+					pageHidden: isPageHidden(target),
+					targetDesc: describeEl(me.target)
+				};
+				if (syntheticClickDepth > 0) scriptClickSample = sample;
+				pendingMouseDown = null;
+			}, {
+				capture: true,
+				passive: true
+			});
+		} catch {}
+	};
+	var formatClickSample = (s) => {
+		if (!s) return "isTrusted=未知(未捕获到脚本派发的 click)";
+		const press = s.pressDurationMs === null ? "n/a" : `${s.pressDurationMs}ms`;
+		return `isTrusted=${s.isTrusted} 坐标=(${s.clientX},${s.clientY}) 事件链=${s.hadPointerChain ? "完整" : "缺失"} 按压=${press} 后台=${s.pageHidden} 目标=${s.targetDesc}`;
+	};
+	var formatLastClickSample = () => formatClickSample(scriptClickSample);
 	var Typr = {
 		parse: function(r) {
 			var e = function(r, e, a, t) {
@@ -27273,19 +27803,35 @@ input:checked + .toggle-slider:before {
 							if (!isOptionSelected(optItem.el)) {
 								if (isElementUiOption) {
 									const primaryClickTarget = optItem.el.matches?.("label.el-radio, label.el-checkbox, .el-radio, .el-checkbox, .nodeLab, .topic-item") || typeof optItem.el.matches !== "function" ? optItem.el : optItem.el.querySelector("label.el-radio, label.el-checkbox, .el-radio, .el-checkbox, .nodeLab, .el-radio__input, .el-checkbox__input") || optItem.el;
-									primaryClickTarget.click();
+									await clickLikeHuman(primaryClickTarget, {
+										signal,
+										scrollIntoView: false,
+										verify: () => isOptionSelected(optItem.el)
+									});
 									await sleep(50, signal);
 									if (!isCurrent() || signal.aborted) return;
 									if (!isOptionSelected(optItem.el) && target !== primaryClickTarget) {
-										target.click();
+										await clickLikeHuman(target, {
+											signal,
+											scrollIntoView: false,
+											verify: () => isOptionSelected(optItem.el)
+										});
 										await sleep(50, signal);
 										if (!isCurrent() || signal.aborted) return;
 									}
 								} else {
-									optItem.el.click();
+									await clickLikeHuman(optItem.el, {
+										signal,
+										scrollIntoView: false,
+										verify: () => isOptionSelected(optItem.el)
+									});
 									await Promise.resolve();
 									if (!isOptionSelected(optItem.el) && target !== optItem.el) {
-										target.click();
+										await clickLikeHuman(target, {
+											signal,
+											scrollIntoView: false,
+											verify: () => isOptionSelected(optItem.el)
+										});
 										await Promise.resolve();
 									}
 								}
@@ -27442,7 +27988,10 @@ input:checked + .toggle-slider:before {
 				} catch {}
 				store.addLog("正在自动进入下一题...", "info");
 				try {
-					nextBtn.click();
+					await clickLikeHuman(nextBtn, {
+						signal,
+						scrollIntoView: false
+					});
 				} catch (err) {
 					clearExamAutoResumeState();
 					store.addLog(`点击【下一题】失败: ${String(err)}`, "warning");
@@ -27513,12 +28062,18 @@ input:checked + .toggle-slider:before {
 				const submitBtn = findQuizActionButton(quizDoc, "submit");
 				if (submitBtn) {
 					if (currentSaveBtn && currentSaveBtn !== submitBtn) {
-						currentSaveBtn.click();
+						await clickLikeHuman(currentSaveBtn, {
+							signal,
+							scrollIntoView: false
+						});
 						store.addLog("已点击底部【保存】按钮保存当前题目作答", "info");
 						await sleep(400, signal);
 						if (!isCurrent() || signal.aborted) return;
 					}
-					submitBtn.click();
+					await clickLikeHuman(submitBtn, {
+						signal,
+						scrollIntoView: false
+					});
 					store.addLog("已点击提交按钮，正在确认提交弹窗", "success");
 					await sleep(600, signal);
 					if (!isCurrent() || signal.aborted) return;
@@ -27528,7 +28083,10 @@ input:checked + .toggle-slider:before {
 						if (!isControlUsable(btn, quizDoc)) continue;
 						const text = btn.innerText || btn.textContent || "";
 						if (text.includes("确") || text.includes("是") || text.includes("提交") || btn.classList?.contains("layui-layer-btn0") || btn.classList?.contains("el-button--primary")) {
-							btn.click();
+							await clickLikeHuman(btn, {
+								signal,
+								scrollIntoView: false
+							});
 							confirmClicked = true;
 							break;
 						}
@@ -27542,7 +28100,10 @@ input:checked + .toggle-slider:before {
 								return /^(?:确定|确认|确认提交|确定提交|提交|提交作业|是)$/.test(getButtonCompactText(btn));
 							});
 							if (matchedConfirm) {
-								matchedConfirm.click();
+								await clickLikeHuman(matchedConfirm, {
+									signal,
+									scrollIntoView: false
+								});
 								break;
 							}
 						}
@@ -27570,17 +28131,26 @@ input:checked + .toggle-slider:before {
 			} catch (e) {}
 			const saveBtn = findQuizActionButton(quizDoc, "save");
 			if (currentSaveBtn && saveBtn && currentSaveBtn !== saveBtn) {
-				currentSaveBtn.click();
+				await clickLikeHuman(currentSaveBtn, {
+					signal,
+					scrollIntoView: false
+				});
 				store.addLog("已点击底部【保存】按钮保存当前题目作答", "info");
 				await sleep(400, signal);
 				if (!isCurrent() || signal.aborted) return;
 			}
 			if (saveBtn) {
-				saveBtn.click();
+				await clickLikeHuman(saveBtn, {
+					signal,
+					scrollIntoView: false
+				});
 				store.addLog("已自动点击暂存按钮，答案已成功保存！", "success");
 			} else if (!currentSaveBtn) store.addLog("未找到暂存按钮，答案已填写在页面中", "info");
 			else {
-				currentSaveBtn.click();
+				await clickLikeHuman(currentSaveBtn, {
+					signal,
+					scrollIntoView: false
+				});
 				store.addLog("已点击底部【保存】按钮，答案已成功保存！", "success");
 			}
 		}
@@ -27593,7 +28163,63 @@ input:checked + .toggle-slider:before {
 		});
 		await sleep(1e3, signal);
 	}
+	var MIN_INTERVAL_MS = 2500;
+	var BURST_LIMIT = 3;
+	var LONG_PAUSE_MIN_MS = 8e3;
+	var LOGNORMAL_MU = Math.log(2.6);
+	var LOGNORMAL_SIGMA = .45;
+	var MAX_SAMPLE_MS = 26e3;
+	var lastSideEffectAt = 0;
+	var burstCount = 0;
+	var isRealDom = () => isRealBrowserDom();
+	var gaussian = () => {
+		let u = 0;
+		let v = 0;
+		while (u === 0) u = Math.random();
+		while (v === 0) v = Math.random();
+		return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+	};
+	var sampleHumanPauseMs = () => {
+		const raw = Math.exp(LOGNORMAL_MU + LOGNORMAL_SIGMA * gaussian());
+		return Math.round(Math.min(MAX_SAMPLE_MS, Math.max(MIN_INTERVAL_MS, raw * 1e3)));
+	};
+	var awaitSideEffectSlot = async (kind, options = {}) => {
+		if (!isRealDom()) return 0;
+		const elapsed = Date.now() - lastSideEffectAt;
+		let need;
+		if (burstCount >= BURST_LIMIT && kind === "expand") {
+			need = Math.round(LONG_PAUSE_MIN_MS + Math.random() * 7e3);
+			burstCount = 0;
+		} else {
+			const base = sampleHumanPauseMs();
+			need = kind === "submit" ? Math.round(base * 1.5) : base;
+		}
+		let waitMs = Math.max(0, need - elapsed);
+		if (typeof options.maxWaitMs === "number") waitMs = Math.min(waitMs, Math.max(0, options.maxWaitMs));
+		if (waitMs > 0) try {
+			await sleep(waitMs, options.signal);
+		} catch {
+			return 0;
+		}
+		lastSideEffectAt = Date.now();
+		burstCount += 1;
+		return waitMs;
+	};
+	var resetPacingState = () => {
+		lastSideEffectAt = 0;
+		burstCount = 0;
+	};
 	var zhihuishuSwitchCooldownUntil = 0;
+	var attemptedSwitchLessonKeys = new Set();
+	var consecutiveSwitchFailures = 0;
+	var MAX_CONSECUTIVE_SWITCH_FAILURES = 2;
+	var autoStoppedBySwitchFailures = false;
+	var isZhihuishuAutoStopped = () => autoStoppedBySwitchFailures;
+	var clearZhihuishuAutoStop = () => {
+		autoStoppedBySwitchFailures = false;
+		consecutiveSwitchFailures = 0;
+		attemptedSwitchLessonKeys.clear();
+	};
 	var lastCompletedLessonKey = null;
 	var sessionCompletedCourseScope = "";
 	var sessionCompletedLessonLabels = new Set();
@@ -27690,13 +28316,31 @@ input:checked + .toggle-slider:before {
 		clearZhihuishuFlightState();
 		return true;
 	};
-	var getZhihuishuSwitchCooldownUntil = () => zhihuishuSwitchCooldownUntil;
+	var switchCooldownScope = "";
+	var getZhihuishuSwitchCooldownUntil = (doc) => {
+		const scope = getCourseScopeKey(doc);
+		if (zhihuishuSwitchCooldownUntil > 0 && switchCooldownScope && scope !== switchCooldownScope) {
+			zhihuishuSwitchCooldownUntil = 0;
+			switchCooldownScope = "";
+		}
+		return zhihuishuSwitchCooldownUntil;
+	};
+	var setZhihuishuSwitchCooldown = (ms, doc) => {
+		zhihuishuSwitchCooldownUntil = Date.now() + ms;
+		switchCooldownScope = getCourseScopeKey(doc);
+	};
 	var getLastCompletedZhihuishuLessonKey = () => lastCompletedLessonKey;
 	var clearZhihuishuCompletionSuppression = () => {
 		lastCompletedLessonKey = null;
 		zhihuishuSwitchCooldownUntil = 0;
+		switchCooldownScope = "";
 		sessionCompletedLessonLabels.clear();
+		sessionCompletedLessonKeys.clear();
 		sessionCompletedCourseScope = "";
+		attemptedSwitchLessonKeys.clear();
+		consecutiveSwitchFailures = 0;
+		autoStoppedBySwitchFailures = false;
+		resetPacingState();
 	};
 	var getZhihuishuHref = (doc) => doc?.location?.href ?? (typeof window !== "undefined" ? window.location?.href || "" : "");
 	var getCourseScopeKey = (doc) => {
@@ -27718,15 +28362,59 @@ input:checked + .toggle-slider:before {
 		if (scope && sessionCompletedCourseScope && scope !== sessionCompletedCourseScope) sessionCompletedLessonLabels.clear();
 		if (scope) sessionCompletedCourseScope = scope;
 	};
+	var getLessonCompareKey = (raw) => {
+		let s = (raw || "").replace(/\s+/g, "").trim();
+		if (!s) return "";
+		s = s.replace(/\d{1,2}:\d{2}(?::\d{2})?$/, "");
+		s = s.replace(/\d{1,3}%$/, "");
+		s = s.replace(/(?:已完成|已学完|未完成|未学习|未开始|学习中|播放中|已学习)+$/, "");
+		return s;
+	};
+	var LESSON_TITLE_FALLBACK = "智慧树视频课程";
+	var isFallbackLessonTitle = (raw) => {
+		const compact = (raw || "").replace(/\s+/g, "").trim();
+		return !compact || compact === LESSON_TITLE_FALLBACK;
+	};
 	var recordSessionCompletedLesson = (doc, label) => {
+		if (isFallbackLessonTitle(label)) return;
 		syncSessionCourseScope(doc);
 		const clean = label.replace(/\s+/g, " ").trim();
-		if (clean && clean !== "智慧树视频课程") sessionCompletedLessonLabels.add(clean);
+		const key = getLessonCompareKey(clean);
+		if (clean || key) {
+			sessionCompletedLessonLabels.add(clean);
+			if (key) sessionCompletedLessonKeys.add(key);
+		}
 	};
+	var sessionCompletedLessonKeys = new Set();
 	var CHAPTER_HEADER_RE = /^\s*(?:第\s*[零一二三四五六七八九十百千0-9]+\s*[章单元篇部分]|Chapter\s*\d+|Unit\s*\d+|模块\s*[零一二三四五六七八九十0-9]+)(?:\s*[:：.\-—\s]\s*\S|\s*$)/i;
 	var CHAPTER_PREFIX_ONLY_RE = /^\s*(?:第\s*[零一二三四五六七八九十百千0-9]+\s*[章单元篇部分]|Chapter\s*\d+|Unit\s*\d+)\s*[:：]?$/i;
 	var AI_LESSON_NUMBER_RE = /^\s*\d+(?:\.\d+)+(?![\d.])\s*\S+/;
 	var AI_LESSON_CN_RE = /^\s*第\s*[零一二三四五六七八九十百千0-9]+\s*[节讲课](?:\s*[:：.\-—\s]|$)/;
+	var getLessonNumberToken = (raw) => {
+		const m = (raw || "").trim().match(/^(\d+(?:\.\d+)+)(?![\d.])/);
+		return m ? m[1] : "";
+	};
+	var getNumberDepth = (token) => token ? token.split(".").length : 0;
+	var dropChapterLevelItems = (items) => {
+		if (items.length < 2) return items;
+		const numbered = items.map((el) => ({
+			el,
+			token: getLessonNumberToken(getNormalizedText(el))
+		})).filter((x) => !!x.token);
+		if (numbered.length < 2) return items;
+		const tokens = numbered.map((x) => x.token);
+		const isChapterLevel = (token) => {
+			const depth = getNumberDepth(token);
+			return tokens.some((other) => {
+				if (other === token) return false;
+				return getNumberDepth(other) > depth && other.startsWith(token + ".");
+			});
+		};
+		const dropped = new Set();
+		for (const x of numbered) if (isChapterLevel(x.token)) dropped.add(x.el);
+		if (dropped.size === 0) return items;
+		return items.filter((el) => !dropped.has(el));
+	};
 	var NON_VIDEO_ITEM_RE = /^\s*(?:\d+(?:\.\d+)*\s*)?(?:章节|单元|随堂|课后|阶段|综合|期末|期中|课程)?(?:测试|测验|小测|自测|作业|考试|讨论|主题讨论|问卷|答疑|阅读|课件|文档|资料|拓展阅读|参考资料)(?:\s*[一二三四五六七八九十\d]+)?\s*$/i;
 	var NAV_OR_HOME_ITEM_RE = /^\s*(?:首页|主页|主界面|返回|返回首页|返回主页|返回课程|返回学习|课程首页|课程主页|我的课程|学习中心|课程详情|课程目录|目录|知识图谱|图谱|AI学伴|智能体|AI互动室|互动室|成绩|学习成绩|学习进度|公告|课程公告|通知|讨论区|问答|笔记|个人中心|退出|退出登录|登录|帮助|设置|反馈)\s*$/i;
 	var NAV_BACK_PREFIX_RE = /^(?:返回|回到)(?:首页|主页|主界面|课程|上一页|列表|学习中心)/;
@@ -27846,8 +28534,16 @@ input:checked + .toggle-slider:before {
 		}
 		const text = getNormalizedText(item);
 		if (text) {
-			if (!options?.ignoreSessionCache && sessionCompletedLessonLabels.has(text)) return true;
-			if (/(?:已完成|已学完|100%)/.test(text) && !/未(?:完成|学完)/.test(text)) return true;
+			if (!options?.ignoreSessionCache) {
+				if (sessionCompletedLessonLabels.has(text)) return true;
+				const key = getLessonCompareKey(text);
+				if (key) {
+					if (sessionCompletedLessonKeys.has(key)) return true;
+					for (const done of sessionCompletedLessonKeys) if (key.startsWith(done) || done.startsWith(key)) return true;
+				}
+			}
+			if (/(?:已完成|已学完|已学|完成学习|learned|completed|finished)/i.test(text) && !/未(?:完成|学完|学习)|(?:un|not[-_]?)(?:finish|complet|done|learn)/i.test(text)) return true;
+			if (/(?:^|[\s(（])100\s*%(?:[\s)）]|$)/.test(text) && /(?:进度|已学|完成)/.test(text)) return true;
 		}
 		if (typeof item.querySelector === "function") {
 			const finishIcon = item.querySelector(".finish-icon, .time_icofinish, .fl.time_icofinish, .finish, .icon-finish, [class*=\"icofinish\"], [class*=\"finish-icon\"]");
@@ -28221,7 +28917,8 @@ input:checked + .toggle-slider:before {
 			});
 			if (matched) {
 				recordZhihuishuFlightEvent("点击关闭提示弹窗", `${describeClickTarget(matched)} tip="${tipText.slice(0, 40)}"`, doc);
-				matched.click();
+				clickLikeHumanSync(matched);
+				recordZhihuishuFlightEvent("提示弹窗点击取证", formatLastClickSample(), doc);
 				store.addLog("已自动关闭智慧树提示弹窗", "info");
 				return true;
 			}
@@ -28302,8 +28999,9 @@ input:checked + .toggle-slider:before {
 	};
 	var solveZhihuishuPopupTest = async (doc, signal, isCurrent, timing) => {
 		if (!findVisiblePopupTestDialog(doc)) return false;
-		const reactionDelay = timing?.reactionDelayMs ?? 1500 + Math.random() * 2500;
-		store.addLog("检测到智慧树随堂弹题，正在模拟阅读题目...", "info");
+		const directAnswer = timing?.directAnswer ?? isRealBrowserDom();
+		const reactionDelay = timing?.reactionDelayMs ?? (directAnswer ? 1200 + Math.random() * 1300 : 1500 + Math.random() * 2500);
+		store.addLog(directAnswer ? "检测到智慧树随堂弹题，将在短暂停顿后直接作答..." : "检测到智慧树随堂弹题，正在模拟阅读题目...", "info");
 		if (reactionDelay > 0) try {
 			await sleep(reactionDelay, signal);
 		} catch {
@@ -28314,14 +29012,17 @@ input:checked + .toggle-slider:before {
 		if (!activeDialog) return false;
 		const tabItems = Array.from(activeDialog.querySelectorAll(".topic-num-item")).filter((tab) => !isElementOrAncestorHidden(tab, doc));
 		const totalTabs = tabItems.length > 0 ? Math.min(tabItems.length, 10) : 1;
-		const clickIntervalMs = timing ? 20 : 250;
+		const clickIntervalMs = timing ? 20 : directAnswer ? 180 : 250;
 		for (let qIdx = 0; qIdx < totalTabs; qIdx++) {
 			if (!isCurrent() || signal.aborted) return false;
 			if (tabItems.length > 0) {
 				const tab = tabItems[qIdx];
 				const isActiveTab = tab.classList?.contains("active") || tab.classList?.contains("is-active") || tab.classList?.contains("current");
 				if (qIdx > 0 || !isActiveTab) {
-					tab.click();
+					await clickLikeHuman(tab, {
+						signal,
+						scrollIntoView: false
+					});
 					try {
 						await sleep(clickIntervalMs, signal);
 					} catch {
@@ -28343,8 +29044,9 @@ input:checked + .toggle-slider:before {
 					options: parsedOptions.map((o) => o.rawText),
 					status: "searching"
 				};
+				const shouldSolve = !directAnswer && Boolean(store.config.aiApiKey.trim());
 				let answers = [];
-				if (store.config.aiApiKey.trim()) {
+				if (shouldSolve) {
 					try {
 						answers = await queryAiAnswer(questionObj, "智慧树视频随堂弹题", signal);
 					} catch {
@@ -28352,7 +29054,7 @@ input:checked + .toggle-slider:before {
 					}
 					if (!isCurrent() || signal.aborted) return false;
 				}
-				if (!answers || answers.length === 0) answers = matchFallbackAnswer(cleanTitle || rawTitle, parsedOptions.map((o) => o.rawText), qIdx + 1);
+				if ((!answers || answers.length === 0) && !directAnswer) answers = matchFallbackAnswer(cleanTitle || rawTitle, parsedOptions.map((o) => o.rawText), qIdx + 1);
 				let matchedOptions = selectBestOptions(parsedOptions, answers, qType);
 				if (matchedOptions.length === 0) matchedOptions = [parsedOptions[0]];
 				for (const optItem of matchedOptions) {
@@ -28361,7 +29063,13 @@ input:checked + .toggle-slider:before {
 					if (!isPopupOptionSelected(optItem.el)) {
 						if (isElementUiOption) {
 							const primaryClickTarget = optItem.el.matches?.("label.el-radio, label.el-checkbox, .el-radio, .el-checkbox, .nodeLab, .topic-item") || typeof optItem.el.matches !== "function" ? optItem.el : optItem.el.querySelector("label.el-radio, label.el-checkbox, .el-radio, .el-checkbox, .nodeLab, .el-radio__input, .el-checkbox__input") || optItem.el;
-							primaryClickTarget.click();
+							await clickWithVerify(primaryClickTarget, {
+								signal,
+								scrollIntoView: false,
+								verify: () => isPopupOptionSelected(optItem.el),
+								checkDelayMs: 120,
+								maxNativeAttempts: 1
+							});
 							try {
 								await sleep(50, signal);
 							} catch {
@@ -28369,7 +29077,13 @@ input:checked + .toggle-slider:before {
 							}
 							if (!isCurrent() || signal.aborted) return false;
 							if (!isPopupOptionSelected(optItem.el) && optItem.clickableEl !== primaryClickTarget) {
-								optItem.clickableEl.click();
+								await clickWithVerify(optItem.clickableEl, {
+									signal,
+									scrollIntoView: false,
+									verify: () => isPopupOptionSelected(optItem.el),
+									checkDelayMs: 120,
+									maxNativeAttempts: 1
+								});
 								try {
 									await sleep(50, signal);
 								} catch {
@@ -28378,10 +29092,22 @@ input:checked + .toggle-slider:before {
 								if (!isCurrent() || signal.aborted) return false;
 							}
 						} else {
-							optItem.el.click();
+							await clickWithVerify(optItem.el, {
+								signal,
+								scrollIntoView: false,
+								verify: () => isPopupOptionSelected(optItem.el),
+								checkDelayMs: 120,
+								maxNativeAttempts: 1
+							});
 							await Promise.resolve();
 							if (!isPopupOptionSelected(optItem.el) && optItem.clickableEl !== optItem.el) {
-								optItem.clickableEl.click();
+								await clickWithVerify(optItem.clickableEl, {
+									signal,
+									scrollIntoView: false,
+									verify: () => isPopupOptionSelected(optItem.el),
+									checkDelayMs: 120,
+									maxNativeAttempts: 1
+								});
 								await Promise.resolve();
 							}
 						}
@@ -28395,7 +29121,7 @@ input:checked + .toggle-slider:before {
 				store.addLog(`智慧树弹题第 ${qIdx + 1} 题已作答: [${matchedOptions.map((o) => o.letter).join(", ")}]`, "success");
 			}
 		}
-		const closeDelay = timing?.closeDelayMs ?? 800 + Math.random() * 700;
+		const closeDelay = timing?.closeDelayMs ?? (directAnswer ? 600 + Math.random() * 600 : 800 + Math.random() * 700);
 		if (closeDelay > 0) try {
 			await sleep(closeDelay, signal);
 		} catch {
@@ -28403,12 +29129,18 @@ input:checked + .toggle-slider:before {
 		}
 		if (!isCurrent() || signal.aborted) return false;
 		const primaryBtn = findPopupCloseButton(findVisiblePopupTestDialog(doc) || activeDialog, doc, { postSubmit: false });
-		const verifyCloseDelay = timing?.verifyCloseDelayMs ?? 350;
+		const verifyCloseDelay = timing?.verifyCloseDelayMs ?? (directAnswer ? 300 : 350);
 		if (primaryBtn) {
 			recordZhihuishuFlightEvent("点击随堂弹题主按钮", describeClickTarget(primaryBtn), doc);
-			primaryBtn.click();
 			const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || "").replace(/\s+/g, "");
+			const closeMode = await clickWithVerify(primaryBtn, {
+				signal,
+				scrollIntoView: false,
+				verify: () => !findVisiblePopupTestDialog(doc),
+				checkDelayMs: 220
+			});
 			store.addLog(btnLabel.includes("提交") ? `已点击智慧树弹题【${btnLabel || "提交作答"}】按钮` : "已点击智慧树弹题关闭/确定按钮", "info");
+			if (closeMode !== "human") store.addLog(`[弹题关闭] 拟真点击未生效，已用原生点击兜底（${closeMode}）`, "warning");
 			if (verifyCloseDelay > 0) {
 				try {
 					await sleep(verifyCloseDelay, signal);
@@ -28426,8 +29158,14 @@ input:checked + .toggle-slider:before {
 			});
 			if (secondaryBtn) {
 				recordZhihuishuFlightEvent("点击随堂弹题关闭按钮", describeClickTarget(secondaryBtn), doc);
-				secondaryBtn.click();
+				const closeMode2 = await clickWithVerify(secondaryBtn, {
+					signal,
+					scrollIntoView: false,
+					verify: () => !findVisiblePopupTestDialog(doc),
+					checkDelayMs: 220
+				});
 				store.addLog("已点击弹题提交后关闭/继续学习按钮", "info");
+				if (closeMode2 !== "human") store.addLog(`[弹题关闭] 第二阶段已用原生点击兜底（${closeMode2}）`, "info");
 				if (verifyCloseDelay > 0) {
 					try {
 						await sleep(verifyCloseDelay, signal);
@@ -28620,9 +29358,9 @@ input:checked + .toggle-slider:before {
 		if (topScopes.length > 0) {
 			const scopedItems = [];
 			for (const scope of topScopes) for (const item of scanRoot(scope)) if (!scopedItems.includes(item)) scopedItems.push(item);
-			if (scopedItems.length > 0) return scopedItems;
+			if (scopedItems.length > 0) return dropChapterLevelItems(scopedItems);
 		}
-		return scanRoot(doc);
+		return dropChapterLevelItems(scanRoot(doc));
 	};
 	var findCurrentZhihuishuPlayElement = (doc) => {
 		if (!doc || typeof doc.querySelector !== "function") return null;
@@ -28632,6 +29370,18 @@ input:checked + .toggle-slider:before {
 		if (aiItems.length === 0) return null;
 		const activeIdx = findActiveAiLessonIndex(aiItems, doc);
 		return activeIdx >= 0 ? aiItems[activeIdx] : null;
+	};
+	var resolveAlternateClickHost = (el, doc) => {
+		if (!el) return null;
+		const selfCls = getElementClassString(el);
+		if (!/(?:^|\s)item-box(?:\s|$)/.test(selfCls)) return null;
+		const parent = el.parentElement;
+		if (!parent) return null;
+		const pCls = getElementClassString(parent);
+		if (!/(?:^|\s)chapter-item(?:\s|$)/.test(pCls)) return null;
+		if (parent === el) return null;
+		if ((getNormalizedText(parent).match(/\d+(?:\.\d+)+(?![\d.])/g) ?? []).length > 1) return null;
+		return isSafeLessonClickTarget(parent, doc) ? parent : null;
 	};
 	var findNextZhihuishuVideoItem = (doc) => {
 		if (!doc || typeof doc.querySelectorAll !== "function") return null;
@@ -28773,9 +29523,22 @@ input:checked + .toggle-slider:before {
 			const beforeSet = new Set(findZhihuishuAiLessonItems(doc));
 			const headerTitle = getNormalizedText(header) || `第 ${i + 1} 章`;
 			store.addLog(`当前章节已学完，正在展开下一章【${headerTitle}】...`, "info");
+			if (isPageHidden(doc)) {
+				store.addLog("页面处于后台，已暂缓展开章节以免触发风控，等待页面恢复可见...", "warning");
+				if (!await waitForPageVisible(signal, {
+					doc,
+					timeoutMs: 9e4
+				}) || !isCurrent() || signal.aborted) return null;
+			}
+			await awaitSideEffectSlot("expand", { signal });
+			if (!isCurrent() || signal.aborted) return null;
 			expandsDone++;
 			recordZhihuishuFlightEvent("点击展开章节", describeClickTarget(header), doc);
-			header.click();
+			await clickLikeHuman(header, {
+				signal,
+				scrollIntoView: false
+			});
+			recordZhihuishuFlightEvent("展开章节点击取证", formatLastClickSample(), doc);
 			const findExpandedCandidate = () => {
 				const nextAfterExpand = findNextZhihuishuVideoItem(doc);
 				if (nextAfterExpand) return nextAfterExpand;
@@ -28825,6 +29588,8 @@ input:checked + .toggle-slider:before {
 			let savedDocTitle = null;
 			let startedActiveEl = null;
 			let startedIconFingerprint = "";
+			let lessonStartedAt = Date.now();
+			const ACTIVE_TRUST_GRACE_MS = 15e3;
 			let videoElement = null;
 			let checkInterval;
 			const restoreCaptchaTitle = () => {
@@ -28895,24 +29660,56 @@ input:checked + .toggle-slider:before {
 				if (explicitTitle) return explicitTitle;
 				return getNormalizedText(findCurrentZhihuishuPlayElement(doc)) || "智慧树视频课程";
 			};
+			const recordFinishBranch = (branch, dur, cur) => {
+				try {
+					if (isRealBrowserDom()) {
+						const pct = dur && dur > 0 && cur !== void 0 ? (cur / dur * 100).toFixed(1) : "n/a";
+						store.addLog(`[完成判定] 分支=${branch} 进度=${pct}%`, "info");
+					}
+				} catch {}
+				return null;
+			};
 			const isCurrentVideoFinished = () => {
 				if (findVisibleZhihuishuCaptchaDialog(doc) || findVisiblePopupTestDialog(doc)) return false;
+				const vid = videoElement;
+				const vidDur = vid?.duration ?? 0;
+				const vidCur = vid?.currentTime ?? 0;
+				const vidProgress = vidDur > 0 ? vidCur / vidDur : -1;
+				let finishBranch = "";
+				if (vid) {
+					if (vid.ended) finishBranch = "video.ended";
+					else if (vidDur > 0 && vidCur >= vidDur - 1) finishBranch = "video.nearEnd";
+					if (finishBranch) return recordFinishBranch(finishBranch, vidDur, vidCur) ?? true;
+				}
+				const describeActive = (el) => {
+					if (!el) return {
+						stale: false,
+						downgraded: false
+					};
+					const elKey = getLessonCompareKey(getNormalizedText(el));
+					const stale = !!elKey && sessionCompletedLessonKeys.has(elKey);
+					const withinGrace = Date.now() - lessonStartedAt < ACTIVE_TRUST_GRACE_MS;
+					return {
+						stale,
+						downgraded: (vidProgress < 0 || vidProgress >= 0 && vidProgress < .8) && withinGrace
+					};
+				};
 				const currentPlay = doc.querySelector(".current_play, .currentPlay");
 				if (currentPlay && typeof currentPlay.querySelector === "function") {
-					const finishIcon = currentPlay.querySelector(".finish-icon, .time_icofinish, .fl.time_icofinish, .finish, .icon-finish, [class*=\"icofinish\"], [class*=\"finish-icon\"]");
-					if (finishIcon && !isElementOrAncestorHidden(finishIcon, doc)) return true;
+					const { stale, downgraded } = describeActive(currentPlay);
+					if (!stale && !downgraded) {
+						const finishIcon = currentPlay.querySelector(".finish-icon, .time_icofinish, .fl.time_icofinish, .finish, .icon-finish, [class*=\"icofinish\"], [class*=\"finish-icon\"]");
+						if (finishIcon && !isElementOrAncestorHidden(finishIcon, doc)) return recordFinishBranch("currentPlay-finishIcon") ?? true;
+					}
 				}
 				const activeEl = findCurrentZhihuishuPlayElement(doc);
 				if (activeEl) {
-					if (isAiLessonItemFinished(activeEl, doc, { ignoreSessionCache: true })) return true;
-					if (startedActiveEl === activeEl && startedIconFingerprint && videoElement && videoElement.duration > 0 && videoElement.currentTime / videoElement.duration >= .8) {
+					const { stale, downgraded } = describeActive(activeEl);
+					if (!stale && !downgraded && isAiLessonItemFinished(activeEl, doc, { ignoreSessionCache: true })) return recordFinishBranch("activeEl-finishedMark") ?? true;
+					if (startedActiveEl === activeEl && startedIconFingerprint && vid && vidDur > 0 && vidCur / vidDur >= .8) {
 						const curFingerprint = getLessonIconFingerprint(activeEl);
-						if (curFingerprint && curFingerprint !== startedIconFingerprint) return true;
+						if (curFingerprint && curFingerprint !== startedIconFingerprint) return recordFinishBranch("activeEl-iconFingerprint") ?? true;
 					}
-				}
-				if (videoElement) {
-					if (videoElement.ended) return true;
-					if (videoElement.duration > 0 && videoElement.currentTime >= videoElement.duration - 1) return true;
 				}
 				return false;
 			};
@@ -29004,18 +29801,72 @@ input:checked + .toggle-slider:before {
 								return finish();
 							}
 							if (!isSafeLessonClickTarget(nextItem, doc)) {
-								zhihuishuSwitchCooldownUntil = Date.now() + 5e3;
+								setZhihuishuSwitchCooldown(5e3, doc);
 								store.addLog("检测到待点击切集目标为导航/返回元素，已自动拦截以防跳回主界面", "warning");
 								return finish();
 							}
+							const nextKey = getLessonCompareKey(getNormalizedText(nextItem));
+							const curKey = getLessonCompareKey(prevLessonTitle);
+							if (nextKey && curKey && (nextKey === curKey || nextKey.startsWith(curKey))) {
+								setZhihuishuSwitchCooldown(5e3, doc);
+								recordZhihuishuFlightEvent("切集目标即当前节，已跳过", `目标=${describeClickTarget(nextItem)}`, doc);
+								store.addLog(`检测到待点击目标仍是当前小节（${prevLessonTitle}），已跳过以免原地打转；下一节定位可能失效`, "warning");
+								return finish();
+							}
+							if (isPageHidden(doc)) {
+								store.addLog("页面处于后台，已暂缓切集以免触发风控，等待页面恢复可见...", "warning");
+								const visible = await waitForPageVisible(context.signal, {
+									doc,
+									timeoutMs: 9e4
+								});
+								if (settled || !visible || !context.isCurrent() || context.signal.aborted) return finish();
+							}
+							await awaitSideEffectSlot("switch", {
+								signal: context.signal,
+								maxWaitMs: 1200
+							});
+							if (settled || !context.isCurrent() || context.signal.aborted) return finish();
 							try {
 								videoElement?.pause();
 							} catch {}
 							const nextLabel = getNormalizedText(nextItem).slice(0, 40);
+							const nextTryKey = getLessonCompareKey(nextLabel);
+							if (nextTryKey && attemptedSwitchLessonKeys.has(nextTryKey) && isRealBrowserDom(nextItem)) {
+								setZhihuishuSwitchCooldown(5e3, doc);
+								store.addLog(`小节【${nextLabel}】本次会话已尝试过切换但未成功，已停止重复尝试以免触发风控。请手动点击该小节继续，或点击【暂停刷课】后重新开始。`, "error");
+								return finish();
+							}
+							if (nextTryKey) attemptedSwitchLessonKeys.add(nextTryKey);
 							recordZhihuishuFlightEvent("点击切换下一节", describeClickTarget(nextItem), doc);
 							store.addLog(nextLabel ? `触发智慧树下一节视频切换：【${nextLabel}】` : "触发智慧树下一节视频切换", "success");
-							nextItem.click();
-							const switchWaitTimeoutMs = options?.switchWaitTimeoutMs ?? 4e3;
+							{
+								const aiList = findZhihuishuAiLessonItems(doc);
+								const activeIdx = findActiveAiLessonIndex(aiList, doc);
+								store.addLog(`[切集诊断] 播放器标题="${prevLessonTitle}" activeIdx=${activeIdx} 候选数=${aiList.length}`, "info");
+								const preview = aiList.slice(0, 5).map((it, i) => {
+									const t = getNormalizedText(it).replace(/\s+/g, " ").slice(0, 28);
+									return `${i}${isAiLessonItemFinished(it, doc) ? "✓" : "·"}${t}`;
+								}).join(" | ");
+								if (preview) store.addLog(`[切集诊断] 候选前5: ${preview}`, "info");
+								const targetText = getNormalizedText(nextItem);
+								const targetToken = getLessonNumberToken(targetText);
+								store.addLog(`[切集诊断] 目标编号="${targetToken || "(无)"}" 段数=${getNumberDepth(targetToken)} 文本="${targetText.replace(/\s+/g, " ").slice(0, 40)}"`, "info");
+								store.addLog(`[环境诊断] ${describeDomEnvironment(nextItem)}`, "info");
+								try {
+									store.addLog(`[目标诊断] ${await diagnoseClickTarget(nextItem)}`, "info");
+								} catch {}
+							}
+							try {
+								installClickTrustProbe(nextItem?.ownerDocument ?? doc);
+							} catch {}
+							await clickLikeHuman(nextItem, {
+								signal: context.signal,
+								scrollIntoView: false
+							});
+							if (getLastClickMode() !== "human") store.addLog(`[点击回退] 拟真链路不可用（${getLastClickMode()}：${getLastFallbackReason() || "未知原因"}），已改用原生 click 保证切集继续进行`, "warning");
+							recordZhihuishuFlightEvent("切集点击取证", formatLastClickSample(), doc);
+							store.addLog(`[点击取证] 方式=${getLastClickMode()} ${formatLastClickSample()}`, "info");
+							const switchWaitTimeoutMs = options?.switchWaitTimeoutMs ?? 8e3;
 							const pollStepMs = Math.min(250, Math.max(20, switchWaitTimeoutMs));
 							const isLessonSwitched = () => {
 								const curPlay = findCurrentZhihuishuPlayElement(doc);
@@ -29027,7 +29878,7 @@ input:checked + .toggle-slider:before {
 								const titleChanged = !!curTitle && curTitle !== prevLessonTitle && !curPlayHasFinishIcon;
 								const srcChanged = !!curSrc && curSrc !== prevSrc;
 								const sameVideoRestarted = prevWasFinishedPlayback && !!curVid && !curVid.ended && curVid.duration > 0 && curVid.currentTime < Math.min(5, curVid.duration - 2) && curVid.currentTime < prevCurrentTime - 2;
-								const videoReset = !!curVid && !curVid.ended && (curVid !== videoElement || srcChanged || sameVideoRestarted || curVid.duration > 0 && curVid.currentTime < curVid.duration - 2);
+								const videoReset = !!curVid && !curVid.ended && (curVid !== videoElement || srcChanged || sameVideoRestarted);
 								if (playNodeChanged) return !curVid || !curVid.ended || videoReset;
 								if (titleChanged || srcChanged || sameVideoRestarted) return !curVid || videoReset;
 								return !!curVid && curVid !== videoElement && !curVid.ended;
@@ -29041,12 +29892,37 @@ input:checked + .toggle-slider:before {
 								}
 								switched = isLessonSwitched();
 							}
+							if (!switched && !settled && context.isCurrent() && !context.signal.aborted && isRealBrowserDom(nextItem)) {
+								const altHost = resolveAlternateClickHost(nextItem, doc);
+								const retryTarget = altHost ?? nextItem;
+								store.addLog(altHost ? `[切集重试] 改点处理器所在容器 ${describeClickTarget(altHost)}` : "[切集重试] 拟真点击未切走，追加一次原生 click 重试", "warning");
+								try {
+									retryTarget.click?.();
+								} catch {}
+								for (let waited = 0; !switched && waited < switchWaitTimeoutMs && !settled && context.isCurrent() && !context.signal.aborted; waited += pollStepMs) {
+									try {
+										await sleep(pollStepMs, context.signal);
+									} catch {
+										return finish();
+									}
+									switched = isLessonSwitched();
+								}
+							}
 							if (switched) {
 								lastCompletedLessonKey = null;
 								zhihuishuSwitchCooldownUntil = 0;
+								consecutiveSwitchFailures = 0;
+								recordSessionCompletedLesson(doc, prevLessonTitle);
+								recordZhihuishuFlightEvent("切集成功", `上一节=${prevLessonTitle} 目标=${nextLabel}`, doc);
+								store.addLog(`智慧树已切换至：${nextLabel || "下一节"}`, "success");
 							} else {
-								zhihuishuSwitchCooldownUntil = Date.now() + 5e3;
-								store.addLog("智慧树切集等待超时，已进入短时防连跳冷却", "warning");
+								consecutiveSwitchFailures++;
+								setZhihuishuSwitchCooldown(5e3, doc);
+								recordZhihuishuFlightEvent("切集失败进入冷却", `目标=${describeClickTarget(nextItem)} ${formatLastClickSample()}`, doc);
+								if (consecutiveSwitchFailures >= MAX_CONSECUTIVE_SWITCH_FAILURES) {
+									autoStoppedBySwitchFailures = true;
+									store.addLog(`连续 ${consecutiveSwitchFailures} 次切换小节失败，已自动停止刷课以免被平台踢回首页。请手动点击目标小节确认可正常切换后，再点击【开始刷课】继续。`, "error");
+								} else store.addLog(`智慧树切集等待超时（第 ${consecutiveSwitchFailures} 次），已进入短时防连跳冷却`, "warning");
 							}
 						}
 					} else {
@@ -29122,6 +29998,22 @@ input:checked + .toggle-slider:before {
 						videoElement = null;
 						isStarted = false;
 					}
+					if (isStarted && videoElement) {
+						const liveVid = doc.querySelector("#vjs_container_html5_api, video.vjs-tech, .videoArea video, video");
+						if (liveVid && liveVid !== videoElement) {
+							detachVideoListeners(videoElement);
+							videoElement = liveVid;
+							startedActiveEl = findCurrentZhihuishuPlayElement(doc);
+							startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
+							lessonStartedAt = Date.now();
+							try {
+								videoElement.addEventListener("timeupdate", onTimeUpdate);
+								videoElement.addEventListener("pause", onPause);
+								videoElement.addEventListener("ended", onEnded);
+							} catch {}
+							store.addLog("[切集重绑] 检测到播放器节点已更换，已重新绑定监听", "info");
+						}
+					}
 					if (isSolvingPopup) return;
 					if (findVisibleZhihuishuCaptchaDialog(doc)) {
 						enterCaptchaWait();
@@ -29195,6 +30087,7 @@ input:checked + .toggle-slider:before {
 							lastCompletedLessonKey = null;
 							startedActiveEl = findCurrentZhihuishuPlayElement(doc);
 							startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
+							lessonStartedAt = Date.now();
 							try {
 								videoElement.playbackRate = 1;
 								videoElement.muted = true;
@@ -29243,7 +30136,11 @@ input:checked + .toggle-slider:before {
 		const nextBtn = rootDocument.querySelector(".jb_btn.jb_btn_92.fr.fs14.nextChapter") || rootDocument.querySelector(".nextChapter") || rootDocument.querySelector("#prevNextFocusNext");
 		if (nextBtn) {
 			store.addLog("触发原生下一章节跳转", "success");
-			nextBtn.click();
+			await awaitSideEffectSlot("switch", { signal });
+			await clickLikeHuman(nextBtn, {
+				signal,
+				scrollIntoView: false
+			});
 			return true;
 		} else {
 			store.addLog("未找到下一章节跳转按钮，可能已至课程末尾", "warning");
@@ -29384,6 +30281,7 @@ input:checked + .toggle-slider:before {
 		resumeCourse() {
 			this.isCoursePausedByUser = false;
 			clearZhihuishuCompletionSuppression();
+			clearZhihuishuAutoStop();
 			this.processedIframeDocs = new WeakSet();
 			store.updateProgress({ status: "playing" });
 			store.addLog("已继续刷课，正在检测课程任务...", "info");
@@ -29465,8 +30363,9 @@ input:checked + .toggle-slider:before {
 			if (isZhihuishuVideoPage(document)) {
 				store.setActionMode("course");
 				if (this.isCoursePausedByUser) return;
+				if (isZhihuishuAutoStopped()) return;
 				clearStaleExamResumeIfSafe();
-				if (Date.now() < getZhihuishuSwitchCooldownUntil()) return;
+				if (Date.now() < getZhihuishuSwitchCooldownUntil(document)) return;
 				const completedKey = getLastCompletedZhihuishuLessonKey();
 				if (completedKey) {
 					if (getZhihuishuLessonKey(document) === completedKey) return;
@@ -29575,6 +30474,7 @@ input:checked + .toggle-slider:before {
 		}
 	};
 	var init = () => {
+		installClickTrustProbe(document);
 		if (window.top !== window.self) return;
 		const mountPanel = () => {
 			if (!document.body) {

@@ -2,6 +2,7 @@ import { store } from '../store';
 import { IframeContext, Question, QuestionType, QuestionSubType } from '../types';
 import { waitIframeLoaded, isFinishedTask } from '../core/iframe';
 import { sleep } from '../core/lifecycle';
+import { clickLikeHuman } from '../core/human-input';
 import { queryAiAnswer, getLastAiQueryFailure, clearLastAiQueryFailure } from './ai-solver/client';
 import { cleanRichTextAnswer, formatToUEditorParagraphs, isAiRefusalOrApology } from '../utils/text-sanitizer';
 import {
@@ -2305,20 +2306,36 @@ export async function doQuizTask(
                         'label.el-radio, label.el-checkbox, .el-radio, .el-checkbox, .nodeLab, .el-radio__input, .el-checkbox__input'
                       ) || optItem.el;
 
-                primaryClickTarget.click();
+                await clickLikeHuman(primaryClickTarget, {
+                  signal,
+                  scrollIntoView: false,
+                  verify: () => isOptionSelected(optItem.el)
+                });
                 await sleep(50, signal);
                 if (!isCurrent() || signal.aborted) return;
 
                 if (!isOptionSelected(optItem.el) && target !== primaryClickTarget) {
-                  target.click();
+                  await clickLikeHuman(target, {
+                    signal,
+                    scrollIntoView: false,
+                    verify: () => isOptionSelected(optItem.el)
+                  });
                   await sleep(50, signal);
                   if (!isCurrent() || signal.aborted) return;
                 }
               } else {
-                optItem.el.click();
+                await clickLikeHuman(optItem.el, {
+                  signal,
+                  scrollIntoView: false,
+                  verify: () => isOptionSelected(optItem.el)
+                });
                 await Promise.resolve();
                 if (!isOptionSelected(optItem.el) && target !== optItem.el) {
-                  target.click();
+                  await clickLikeHuman(target, {
+                    signal,
+                    scrollIntoView: false,
+                    verify: () => isOptionSelected(optItem.el)
+                  });
                   await Promise.resolve();
                 }
               }
@@ -2573,7 +2590,7 @@ export async function doQuizTask(
 
       store.addLog('正在自动进入下一题...', 'info');
       try {
-        nextBtn.click();
+        await clickLikeHuman(nextBtn, { signal, scrollIntoView: false });
       } catch (err) {
         clearExamAutoResumeState();
         store.addLog(`点击【下一题】失败: ${String(err)}`, 'warning');
@@ -2681,12 +2698,12 @@ export async function doQuizTask(
 
       if (submitBtn) {
         if (currentSaveBtn && currentSaveBtn !== submitBtn) {
-          currentSaveBtn.click();
+          await clickLikeHuman(currentSaveBtn, { signal, scrollIntoView: false });
           store.addLog('已点击底部【保存】按钮保存当前题目作答', 'info');
           await sleep(400, signal);
           if (!isCurrent() || signal.aborted) return;
         }
-        submitBtn.click();
+        await clickLikeHuman(submitBtn, { signal, scrollIntoView: false });
         store.addLog('已点击提交按钮，正在确认提交弹窗', 'success');
 
         // Click secondary confirmation modal if present (e.g. LayUI, Chaoxing, Element UI, or generic dialog modal)
@@ -2708,7 +2725,7 @@ export async function doQuizTask(
             btn.classList?.contains('layui-layer-btn0') ||
             btn.classList?.contains('el-button--primary')
           ) {
-            btn.click();
+            await clickLikeHuman(btn, { signal, scrollIntoView: false });
             confirmClicked = true;
             break;
           }
@@ -2731,7 +2748,7 @@ export async function doQuizTask(
               );
             });
             if (matchedConfirm) {
-              matchedConfirm.click();
+              await clickLikeHuman(matchedConfirm, { signal, scrollIntoView: false });
               break;
             }
           }
@@ -2773,19 +2790,19 @@ export async function doQuizTask(
     const saveBtn = findQuizActionButton(quizDoc, 'save');
 
     if (currentSaveBtn && saveBtn && currentSaveBtn !== saveBtn) {
-      currentSaveBtn.click();
+      await clickLikeHuman(currentSaveBtn, { signal, scrollIntoView: false });
       store.addLog('已点击底部【保存】按钮保存当前题目作答', 'info');
       await sleep(400, signal);
       if (!isCurrent() || signal.aborted) return;
     }
 
     if (saveBtn) {
-      saveBtn.click();
+      await clickLikeHuman(saveBtn, { signal, scrollIntoView: false });
       store.addLog('已自动点击暂存按钮，答案已成功保存！', 'success');
     } else if (!currentSaveBtn) {
       store.addLog('未找到暂存按钮，答案已填写在页面中', 'info');
     } else {
-      currentSaveBtn.click();
+      await clickLikeHuman(currentSaveBtn, { signal, scrollIntoView: false });
       store.addLog('已点击底部【保存】按钮，答案已成功保存！', 'success');
     }
   }
