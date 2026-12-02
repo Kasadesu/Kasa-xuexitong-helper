@@ -113,6 +113,7 @@ import {
   getZhihuishuLessonKey
 } from '../src/adapters/zhihuishu-video';
 import { ChapterScheduler } from '../src/core/scheduler';
+import { clickLikeHuman, clickWithVerify, getLastClickMode } from '../src/core/human-input';
 import { PANEL_STYLES } from '../src/ui/style';
 import { parseAiResponse } from '../src/adapters/ai-solver/parser';
 import { buildAiPrompt } from '../src/adapters/ai-solver/prompt';
@@ -9929,6 +9930,219 @@ C 是温迪（风神巴巴托斯）
         clearZhihuishuFlightState();
         (globalThis as any).GM_getValue = prevGmGet;
         (globalThis as any).GM_setValue = prevGmSet;
+      }
+    });
+
+    it('25.18 PR #1 & PR #3 回归：拟真点击沙箱 view 修复、clickWithVerify 防反选、章/节编号层级过滤与弹题无 AI 直接作答', async () => {
+      const prevKey = store.config.aiApiKey;
+      const prevXhr = (globalThis as any).GM_xmlhttpRequest;
+      const prevDoc = (globalThis as any).document;
+
+      try {
+        // 1. clickLikeHuman 沙箱 MouseEvent view 校验修复：必须传元素真实 ownerDocument.defaultView
+        const dispatchedEvents: string[] = [];
+        const realWin: any = {
+          MouseEvent: class FakeMouseEvent {
+            type: string;
+            init: any;
+            constructor(type: string, init: any) {
+              if (init?.view && init.view !== realWin) {
+                throw new TypeError("Failed to construct 'MouseEvent': member view is not of type Window.");
+              }
+              this.type = type;
+              this.init = init;
+            }
+          },
+          PointerEvent: class FakePointerEvent {
+            type: string;
+            init: any;
+            constructor(type: string, init: any) {
+              if (init?.view && init.view !== realWin) {
+                throw new TypeError("Failed to construct 'PointerEvent': member view is not of type Window.");
+              }
+              this.type = type;
+              this.init = init;
+            }
+          }
+        };
+        const fakeRealDoc: any = {
+          defaultView: realWin,
+          createElement: () => ({}),
+          nodeType: 9
+        };
+        (globalThis as any).document = fakeRealDoc;
+
+        let nativeClickCount = 0;
+        const realDomBtn: any = {
+          nodeType: 1,
+          tagName: 'BUTTON',
+          isConnected: true,
+          ownerDocument: fakeRealDoc,
+          getBoundingClientRect: () => ({ left: 100, top: 80, width: 120, height: 36, right: 220, bottom: 116 }),
+          dispatchEvent: (ev: any) => {
+            dispatchedEvents.push(ev.type);
+            return true;
+          },
+          click: () => {
+            nativeClickCount++;
+          }
+        };
+
+        const humanOk = await clickLikeHuman(realDomBtn, {
+          signal: new AbortController().signal,
+          scrollIntoView: false
+        });
+        assert.equal(humanOk, true, '沙箱环境下必须走完拟真事件链而不静默降级');
+        assert.equal(getLastClickMode(), 'human');
+        assert.ok(dispatchedEvents.includes('pointerdown') && dispatchedEvents.includes('click'));
+        assert.equal(nativeClickCount, 0, '拟真链路成功时不应触发原生兜底');
+
+        // 2. clickWithVerify(maxNativeAttempts=1)：合成事件未生效时仅触发 1 次原生 click 兜底（防止单选/多选反选）
+        let radioSelected = false;
+        let radioNativeClicks = 0;
+        const vueRadio: any = {
+          nodeType: 1,
+          tagName: 'LABEL',
+          isConnected: true,
+          ownerDocument: fakeRealDoc,
+          getBoundingClientRect: () => ({ left: 50, top: 50, width: 200, height: 30, right: 250, bottom: 80 }),
+          dispatchEvent: () => true, // 模拟 Vue 组件忽略合成事件
+          click: () => {
+            radioNativeClicks++;
+            radioSelected = !radioSelected;
+          }
+        };
+        const verifyMode = await clickWithVerify(vueRadio, {
+          signal: new AbortController().signal,
+          scrollIntoView: false,
+          verify: () => radioSelected,
+          checkDelayMs: 10,
+          maxNativeAttempts: 1
+        });
+        assert.equal(verifyMode, 'human-then-native');
+        assert.equal(radioNativeClicks, 1, 'maxNativeAttempts=1 必须仅兜底 1 次');
+        assert.equal(radioSelected, true, '单选框必须保持选中不被二次反选');
+
+        // 3. dropChapterLevelItems：同目录下同时出现 1.1（章）与 1.1.1 / 1.1.2（子小节）时，剔除 1.1
+        const makeItem = (text: string): any => ({
+          tagName: 'DIV',
+          className: 'item-box',
+          style: { display: '', visibility: '' },
+          innerText: text,
+          textContent: text,
+          closest: (sel: string) => (sel.includes('.chapter-content') ? {} : null),
+          contains: () => false,
+          getAttribute: () => null,
+          querySelectorAll: () => []
+        });
+        const chap11 = makeItem('1.1 第一节总览');
+        const sub111 = makeItem('1.1.1 核心概念');
+        const sub112 = makeItem('1.1.2 应用案例');
+        const hierarchyDoc: any = {
+          defaultView: { getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) },
+          querySelectorAll: (sel: string) => (sel.includes('.item-box') ? [chap11, sub111, sub112] : [])
+        };
+        const lessons = findZhihuishuAiLessonItems(hierarchyDoc);
+        assert.deepEqual(lessons, [sub111, sub112], '必须按编号深度剔除 1.1 章级标题，仅保留 1.1.1 与 1.1.2');
+
+        // 4. solveZhihuishuPopupTest directAnswer=true：配置了 AI Key 也不调用 AI，直接选第 1 项并关闭弹窗
+        (globalThis as any).document = prevDoc;
+        store.config.aiApiKey = 'sk-should-not-be-called';
+        let aiCalls = 0;
+        (globalThis as any).GM_xmlhttpRequest = () => {
+          aiCalls++;
+        };
+
+        let dialogVisible = true;
+        let optAClicked = 0;
+        let optBClicked = 0;
+        let submitClicked = 0;
+        const optA: any = {
+          tagName: 'LI',
+          className: 'topic-item',
+          style: {},
+          innerText: 'A. 第一个选项',
+          textContent: 'A. 第一个选项',
+          classList: { contains: (c: string) => optAClicked > 0 && c === 'active' },
+          getAttribute: () => null,
+          closest: () => null,
+          contains: () => false,
+          querySelector: () => null,
+          click: () => {
+            optAClicked++;
+          }
+        };
+        const optB: any = {
+          tagName: 'LI',
+          className: 'topic-item',
+          style: {},
+          innerText: 'B. 第二个选项',
+          textContent: 'B. 第二个选项',
+          classList: { contains: () => false },
+          getAttribute: () => null,
+          closest: () => null,
+          contains: () => false,
+          querySelector: () => null,
+          click: () => {
+            optBClicked++;
+          }
+        };
+        const submitBtn: any = {
+          tagName: 'BUTTON',
+          className: 'btn',
+          style: {},
+          innerText: '提交作答',
+          textContent: '提交作答',
+          classList: { contains: () => false },
+          getAttribute: () => null,
+          hasAttribute: () => false,
+          closest: () => null,
+          contains: () => false,
+          click: () => {
+            submitClicked++;
+            dialogVisible = false;
+          }
+        };
+        const popupDialog: any = {
+          tagName: 'DIV',
+          className: 'dialog-test',
+          style: { get display() { return dialogVisible ? 'block' : 'none'; } },
+          innerText: '随堂练习 1. [单选题] 测试题干 A. 第一个选项 B. 第二个选项 提交作答',
+          textContent: '随堂练习 1. [单选题] 测试题干 A. 第一个选项 B. 第二个选项 提交作答',
+          closest: () => null,
+          contains: (n: any) => n === optA || n === optB || n === submitBtn,
+          querySelector: (sel: string) => (sel.includes('topic-title') ? { innerText: '1. [单选题] 测试题干' } : null),
+          querySelectorAll: (sel: string) => {
+            if (sel.includes('.topic-item')) return [optA, optB];
+            if (sel.includes('button')) return [submitBtn];
+            return [];
+          }
+        };
+        const popupDoc: any = {
+          defaultView: {
+            getComputedStyle: (el: any) => ({
+              display: el === popupDialog ? (dialogVisible ? 'block' : 'none') : 'block',
+              visibility: 'visible'
+            })
+          },
+          querySelectorAll: (sel: string) => (sel.includes('.dialog-test') ? [popupDialog] : [])
+        };
+
+        const solved = await solveZhihuishuPopupTest(
+          popupDoc,
+          new AbortController().signal,
+          () => true,
+          { reactionDelayMs: 10, closeDelayMs: 10, verifyCloseDelayMs: 10, directAnswer: true }
+        );
+        assert.equal(solved, true, '随堂弹题直接作答必须成功关闭弹窗');
+        assert.equal(aiCalls, 0, 'directAnswer=true 时绝不可调用 AI 接口');
+        assert.equal(optAClicked, 1, '直接作答必须选中第 1 项');
+        assert.equal(optBClicked, 0);
+        assert.equal(submitClicked, 1);
+      } finally {
+        (globalThis as any).document = prevDoc;
+        (globalThis as any).GM_xmlhttpRequest = prevXhr;
+        store.config.aiApiKey = prevKey;
       }
     });
   });
