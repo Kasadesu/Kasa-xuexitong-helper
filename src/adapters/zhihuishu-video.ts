@@ -2459,9 +2459,9 @@ export const playZhihuishuVideoTask = async (
     let savedDocTitle: string | null = null;
     let startedActiveEl: HTMLElement | null = null;
     let startedIconFingerprint = '';
-    /** 本节开始信任目录标记的时间基准，用于避免视频卡在 0 时永久压制完成判定 */
+    /** 本节开始信任目录标记的时间基准，用于避免切集瞬间旧高亮残留误判，又不拖慢已看 95% 补播的提前切集 */
     let lessonStartedAt = Date.now();
-    const ACTIVE_TRUST_GRACE_MS = 90_000;
+    const ACTIVE_TRUST_GRACE_MS = 15_000;
     let videoElement: HTMLVideoElement | null = null;
     let checkInterval: ReturnType<typeof setInterval>;
 
