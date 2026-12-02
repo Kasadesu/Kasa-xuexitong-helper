@@ -3307,146 +3307,6 @@ input:checked + .toggle-slider:before {
 			}, 300);
 		});
 	};
-	var playMediaTask = async (mediaType, iframe, iframeDocument, context) => {
-		return new Promise((resolve, reject) => {
-			store.addLog(`发现一个${mediaType === "video" ? "视频" : "音频"}任务点，正在初始化`, "info");
-			let settled = false;
-			let isStarted = false;
-			let mediaElement = null;
-			let checkInterval;
-			const formatTime = (secs) => {
-				if (!secs || isNaN(secs)) return "00:00";
-				return `${Math.floor(secs / 60).toString().padStart(2, "0")}:${Math.floor(secs % 60).toString().padStart(2, "0")}`;
-			};
-			const onTimeUpdate = () => {
-				if (!mediaElement) return;
-				const cur = mediaElement.currentTime || 0;
-				const dur = mediaElement.duration || 0;
-				const pct = dur > 0 ? Math.min(100, cur / dur * 100) : 0;
-				store.updateProgress({
-					title: mediaType === "video" ? "视频播放任务点" : "音频播放任务点",
-					percent: Math.round(pct * 10) / 10,
-					currentTime: formatTime(cur),
-					duration: formatTime(dur),
-					status: mediaElement.paused ? "paused" : "playing"
-				});
-			};
-			const cleanup = () => {
-				clearInterval(checkInterval);
-				if (mediaElement) {
-					mediaElement.removeEventListener("timeupdate", onTimeUpdate);
-					mediaElement.removeEventListener("pause", onPause);
-					mediaElement.removeEventListener("ended", onEnded);
-				}
-				context.signal.removeEventListener("abort", onAbort);
-			};
-			const finish = () => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				store.updateProgress({
-					percent: 100,
-					status: "finished"
-				});
-				try {
-					mediaElement?.pause();
-				} catch {}
-				resolve();
-			};
-			const fail = (error) => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				reject(error);
-			};
-			const onAbort = () => finish();
-			const onPause = async () => {
-				if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
-				const jitterDelay = getHumanJitterDelay(store.config.randomDelayBase, store.config.randomDelayJitter);
-				store.addLog(`检测到媒体被暂停，将在 ${(jitterDelay / 1e3).toFixed(1)} 秒后自动恢复播放`, "warning");
-				try {
-					await sleep(jitterDelay, context.signal);
-				} catch {
-					return finish();
-				}
-				if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
-				try {
-					await mediaElement?.play();
-				} catch (e) {
-					fail(e);
-				}
-			};
-			const onEnded = () => {
-				if (context.isCurrent()) store.addLog(`${mediaType === "video" ? "视频" : "音频"}播放完毕，等待后台状态入库`, "info");
-				finish();
-			};
-			context.signal.addEventListener("abort", onAbort, { once: true });
-			checkInterval = window.setInterval(async () => {
-				if (settled) return;
-				if (!context.isCurrent()) return finish();
-				if (isFinishedTask(iframe)) {
-					store.addLog(`${mediaType === "video" ? "视频" : "音频"}任务点官方确认完成`, "success");
-					return finish();
-				}
-				if (!isStarted) {
-					mediaElement = iframeDocument.querySelector(mediaType);
-					if (mediaElement) {
-						if (mediaElement.duration > 0 && mediaElement.currentTime >= mediaElement.duration - 1) {
-							store.addLog(`${mediaType === "video" ? "视频" : "音频"}媒体已处于完播状态`, "success");
-							return finish();
-						}
-						isStarted = true;
-						try {
-							mediaElement.playbackRate = 1;
-							mediaElement.muted = true;
-							store.addLog("启动 1.0x 原速静音播放，已就绪", "info");
-							await mediaElement.play();
-							if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
-							mediaElement.addEventListener("timeupdate", onTimeUpdate);
-							mediaElement.addEventListener("pause", onPause);
-							mediaElement.addEventListener("ended", onEnded);
-							if (mediaElement.ended) onEnded();
-						} catch (err) {
-							store.addLog(`自动播放被浏览器策略限制，将在重试: ${String(err)}`, "warning");
-							isStarted = false;
-						}
-					}
-				} else if (mediaElement) {
-					if (mediaElement.duration > 0 && mediaElement.currentTime >= mediaElement.duration - 1) {
-						store.addLog(`${mediaType === "video" ? "视频" : "音频"}媒体已处于完播状态`, "success");
-						return finish();
-					}
-				}
-			}, 1500);
-			if (!context.isCurrent()) finish();
-		});
-	};
-	var readDocumentTask = async (iframeWindow, context) => {
-		store.addLog("发现文档/课件任务点，开始自动浏览", "info");
-		const doc = iframeWindow.document;
-		const viewerFrame = doc.querySelector("#panView");
-		const targetDoc = viewerFrame?.contentDocument || doc;
-		const targetWin = viewerFrame?.contentWindow || iframeWindow;
-		const scrollDown = () => {
-			try {
-				const scrollHeight = Math.max(targetDoc.body?.scrollHeight || 0, targetDoc.documentElement?.scrollHeight || 0);
-				targetWin.scrollTo({
-					top: scrollHeight,
-					behavior: "smooth"
-				});
-			} catch {}
-		};
-		scrollDown();
-		const delayMs = Math.max(4e3, getHumanJitterDelay(store.config.randomDelayBase, store.config.randomDelayJitter));
-		try {
-			await sleep(delayMs, context.signal);
-		} catch {
-			return;
-		}
-		if (!context.isCurrent()) return;
-		scrollDown();
-		store.addLog("文档阅读完成", "success");
-	};
 	var randBetween = (min, max) => min + Math.random() * (max - min);
 	var getWindowOf = (el) => {
 		try {
@@ -4057,6 +3917,524 @@ input:checked + .toggle-slider:before {
 		return `isTrusted=${s.isTrusted} 坐标=(${s.clientX},${s.clientY}) 事件链=${s.hadPointerChain ? "完整" : "缺失"} 按压=${press} 后台=${s.pageHidden} 目标=${s.targetDesc}`;
 	};
 	var formatLastClickSample = () => formatClickSample(scriptClickSample);
+	var switchedVideoSrcMap = new WeakMap();
+	var lastFailureLogged = "";
+	var unwrapObj = (obj) => {
+		try {
+			if (obj && typeof obj === "object" && "wrappedJSObject" in obj && obj.wrappedJSObject) return obj.wrappedJSObject;
+		} catch {}
+		return obj;
+	};
+	var getVideoSrcKey = (el) => {
+		try {
+			return (el.currentSrc || el.src || "").trim() || "__default__";
+		} catch {
+			return "__default__";
+		}
+	};
+	var getVideojsCandidates = (el) => {
+		const list = [];
+		const push = (v) => {
+			const raw = unwrapObj(v);
+			if (raw && !list.includes(raw)) list.push(raw);
+		};
+		try {
+			if (typeof unsafeWindow !== "undefined" && unsafeWindow) {
+				push(unsafeWindow.videojs);
+				push(unwrapObj(unsafeWindow)?.videojs);
+			}
+		} catch {}
+		try {
+			const win = el?.ownerDocument?.defaultView;
+			if (win) {
+				push(win.videojs);
+				push(unwrapObj(win)?.videojs);
+			}
+		} catch {}
+		try {
+			push(globalThis?.videojs);
+		} catch {}
+		return list;
+	};
+	var getPlayerCandidates = (el) => {
+		const list = [];
+		const push = (p) => {
+			const raw = unwrapObj(p);
+			if (raw && !list.includes(raw)) list.push(raw);
+		};
+		const rawEl = unwrapObj(el);
+		try {
+			push(rawEl?.player);
+		} catch {}
+		try {
+			push(el?.player);
+		} catch {}
+		const elId = (() => {
+			try {
+				return (el.id || "").trim();
+			} catch {
+				return "";
+			}
+		})();
+		const vjsList = getVideojsCandidates(el);
+		for (const vjs of vjsList) {
+			try {
+				if (typeof vjs.getPlayer === "function") {
+					if (elId) push(vjs.getPlayer(elId));
+					push(vjs.getPlayer(rawEl));
+					push(vjs.getPlayer("vjs_container"));
+					push(vjs.getPlayer("video"));
+					push(vjs.getPlayer());
+				}
+			} catch {}
+			try {
+				const players = vjs.players;
+				if (players && typeof players === "object") {
+					const allPlayers = Object.keys(players).map((k) => unwrapObj(players[k])).filter(Boolean);
+					for (const p of allPlayers) try {
+						const pEl = typeof p.el === "function" ? p.el() : p.el;
+						if (pEl && (pEl === rawEl || pEl === el || pEl.contains?.(el) || pEl.contains?.(rawEl))) push(p);
+					} catch {}
+					for (const p of allPlayers) push(p);
+				}
+			} catch {}
+		}
+		try {
+			if (rawEl?.hls) push({ hls: rawEl.hls });
+		} catch {}
+		return list;
+	};
+	var getTech = (player) => {
+		try {
+			return unwrapObj(typeof player?.tech === "function" ? player.tech(true) : player?.tech) || null;
+		} catch {
+			return null;
+		}
+	};
+	var getHlsInstance = (player) => {
+		const tech = getTech(player);
+		try {
+			const hls = unwrapObj(tech?.hls || tech?.vhs || player?.hls || player?.vhs || null);
+			if (hls) return hls;
+		} catch {}
+		return null;
+	};
+	var pickLowestLevel = (levels) => {
+		let best = null;
+		const len = Number(levels?.length) || 0;
+		for (let i = 0; i < len; i++) {
+			const lv = levels[i] || {};
+			const height = Number(lv.height) || 0;
+			const bitrate = Number(lv.bitrate ?? lv.bandwidth) || 0;
+			const score = height > 0 ? height : bitrate;
+			if (score <= 0) continue;
+			if (!best || score < best.score) best = {
+				index: i,
+				height: height > 0 ? height : null,
+				score
+			};
+		}
+		return best ? {
+			index: best.index,
+			height: best.height
+		} : null;
+	};
+	var pickLowestResolutionLabel = (groupedSrc) => {
+		const entries = Object.keys(groupedSrc || {}).filter(Boolean);
+		if (entries.length <= 1) return null;
+		const rankLabel = (raw) => {
+			const s = raw.toLowerCase().replace(/\s+/g, "");
+			if (/流畅|省流|极速|低清|ld/.test(s)) return 10;
+			if (/标清|普通|sd/.test(s)) return 20;
+			const pMatch = s.match(/(\d{3,4})p/);
+			if (pMatch) return 100 + Number(pMatch[1]);
+			if (/^\d{3,4}$/.test(s)) return 100 + Number(s);
+			if (/高清|hd/.test(s)) return 900;
+			if (/超清|蓝光|原画|fhd|uhd|4k/.test(s)) return 1e3;
+			return 500;
+		};
+		let bestLabel = null;
+		let bestRank = Infinity;
+		for (const label of entries) {
+			const r = rankLabel(label);
+			if (r < bestRank) {
+				bestRank = r;
+				bestLabel = label;
+			}
+		}
+		return bestLabel;
+	};
+	var trySwitchViaHlsJs = (player) => {
+		const hls = getHlsInstance(player);
+		if (!hls) return null;
+		let levels = [];
+		try {
+			levels = Array.isArray(hls.levels) ? hls.levels : [];
+		} catch {
+			levels = [];
+		}
+		if (levels.length === 0) return null;
+		const lowest = pickLowestLevel(levels);
+		if (!lowest) return null;
+		let applied = false;
+		try {
+			try {
+				hls.autoLevelEnabled = false;
+			} catch {}
+			hls.currentLevel = lowest.index;
+			applied = true;
+		} catch {
+			applied = false;
+		}
+		if (!applied) try {
+			if (typeof hls.loadLevel === "number") {
+				hls.loadLevel = lowest.index;
+				applied = true;
+			}
+		} catch {}
+		if (!applied) return null;
+		const label = lowest.height ? `${lowest.height}P` : `第 ${lowest.index + 1} 档`;
+		return {
+			ok: true,
+			height: lowest.height,
+			levelCount: levels.length,
+			engine: "hls",
+			label
+		};
+	};
+	var trySwitchViaQualityLevels = (player) => {
+		if (typeof player?.qualityLevels !== "function") return null;
+		let ql = null;
+		try {
+			ql = unwrapObj(player.qualityLevels());
+		} catch {
+			ql = null;
+		}
+		const len = Number(ql?.length) || 0;
+		if (len === 0) return null;
+		const lowest = pickLowestLevel(ql);
+		if (!lowest) return null;
+		try {
+			for (let i = 0; i < len; i++) if (ql[i] && "enabled" in ql[i]) ql[i].enabled = i === lowest.index;
+			const label = lowest.height ? `${lowest.height}P` : `第 ${lowest.index + 1} 档`;
+			return {
+				ok: true,
+				height: lowest.height,
+				levelCount: len,
+				engine: "qualityLevels",
+				label
+			};
+		} catch {
+			return null;
+		}
+	};
+	var trySwitchViaVhsRepresentations = (player) => {
+		const vhs = unwrapObj(getTech(player)?.vhs || player?.vhs || null);
+		if (!vhs || typeof vhs.representations !== "function") return null;
+		let reps = [];
+		try {
+			const raw = vhs.representations();
+			reps = Array.isArray(raw) ? raw : [];
+		} catch {
+			reps = [];
+		}
+		if (reps.length === 0) return null;
+		const lowest = pickLowestLevel(reps);
+		if (!lowest) return null;
+		try {
+			let toggled = false;
+			for (let i = 0; i < reps.length; i++) if (typeof reps[i]?.enabled === "function") {
+				reps[i].enabled(i === lowest.index);
+				toggled = true;
+			}
+			if (!toggled) return null;
+			const label = lowest.height ? `${lowest.height}P` : `第 ${lowest.index + 1} 档`;
+			return {
+				ok: true,
+				height: lowest.height,
+				levelCount: reps.length,
+				engine: "vhsRepresentations",
+				label
+			};
+		} catch {
+			return null;
+		}
+	};
+	var trySwitchViaResolutionSwitcher = (player) => {
+		if (typeof player?.currentResolution !== "function") return null;
+		try {
+			const grouped = player?.groupedSrc?.label;
+			if (!grouped || typeof grouped !== "object") return null;
+			const lowestLabel = pickLowestResolutionLabel(grouped);
+			if (!lowestLabel) return null;
+			if (player.currentResolution()?.label !== lowestLabel) player.currentResolution(lowestLabel);
+			const numMatch = lowestLabel.match(/(\d{3,4})/);
+			return {
+				ok: true,
+				height: numMatch ? Number(numMatch[1]) : null,
+				levelCount: Object.keys(grouped).length,
+				engine: "resolutionSwitcher",
+				label: lowestLabel
+			};
+		} catch {
+			return null;
+		}
+	};
+	var switchToLowestQuality = (videoEl, options = {}) => {
+		const empty = {
+			ok: false,
+			height: null,
+			levelCount: 0,
+			engine: "none"
+		};
+		if (!videoEl || !options.forceInTest && !isRealBrowserDom(videoEl)) return {
+			...empty,
+			reason: "非真实浏览器环境"
+		};
+		const srcKey = getVideoSrcKey(videoEl);
+		if (switchedVideoSrcMap.get(videoEl) === srcKey) return {
+			...empty,
+			reason: "本节已处理过"
+		};
+		const players = getPlayerCandidates(videoEl);
+		if (players.length === 0) {
+			const reason = "未取得播放器实例";
+			if (!options.silentFailureLog && lastFailureLogged !== reason) {
+				lastFailureLogged = reason;
+				store.addLog(`[画质] ${reason}，已跳过自动切换`, "info");
+			}
+			return {
+				...empty,
+				reason
+			};
+		}
+		for (const player of players) {
+			const res = trySwitchViaHlsJs(player) || trySwitchViaQualityLevels(player) || trySwitchViaVhsRepresentations(player) || trySwitchViaResolutionSwitcher(player);
+			if (res && res.ok) {
+				switchedVideoSrcMap.set(videoEl, srcKey);
+				lastFailureLogged = "";
+				store.addLog(`[画质] 已切换至最低画质（${res.label || "最低档"}，共 ${res.levelCount} 档，内核=${res.engine}）`, "success");
+				return res;
+			}
+		}
+		const reason = "未取得码率列表";
+		if (!options.silentFailureLog && lastFailureLogged !== reason) {
+			lastFailureLogged = reason;
+			store.addLog(`[画质] ${reason}，已跳过自动切换`, "info");
+		}
+		return {
+			...empty,
+			reason
+		};
+	};
+	var scheduleLowestQualitySwitch = (videoEl, options = {}) => {
+		if (!videoEl || !options.forceInTest && !isRealBrowserDom(videoEl)) return () => {};
+		if (options.signal?.aborted) return () => {};
+		let done = false;
+		const timers = [];
+		const cleanup = () => {
+			if (done) return;
+			done = true;
+			for (const t of timers) clearTimeout(t);
+			timers.length = 0;
+			try {
+				videoEl.removeEventListener?.("loadedmetadata", onMediaReady);
+				videoEl.removeEventListener?.("playing", onMediaReady);
+			} catch {}
+			try {
+				options.signal?.removeEventListener?.("abort", cleanup);
+			} catch {}
+		};
+		const attempt = (isFinal) => {
+			if (done || options.signal?.aborted) {
+				cleanup();
+				return true;
+			}
+			const res = switchToLowestQuality(videoEl, {
+				forceInTest: options.forceInTest,
+				silentFailureLog: !isFinal
+			});
+			if (res.ok || res.reason === "本节已处理过") {
+				if (res.ok) try {
+					options.onSwitched?.(res);
+				} catch {}
+				cleanup();
+				return true;
+			}
+			return false;
+		};
+		const onMediaReady = () => {
+			attempt(false);
+		};
+		if (attempt(false)) return () => {};
+		try {
+			videoEl.addEventListener?.("loadedmetadata", onMediaReady, { once: true });
+			videoEl.addEventListener?.("playing", onMediaReady, { once: true });
+		} catch {}
+		try {
+			options.signal?.addEventListener?.("abort", cleanup, { once: true });
+		} catch {}
+		const retryDelays = options.retryDelaysMs ?? [1500, 4e3];
+		retryDelays.forEach((delay, idx) => {
+			const isFinal = idx === retryDelays.length - 1;
+			const t = globalThis.setTimeout(() => {
+				if (!attempt(isFinal) && isFinal) cleanup();
+			}, delay);
+			timers.push(t);
+		});
+		return cleanup;
+	};
+	var playMediaTask = async (mediaType, iframe, iframeDocument, context) => {
+		return new Promise((resolve, reject) => {
+			store.addLog(`发现一个${mediaType === "video" ? "视频" : "音频"}任务点，正在初始化`, "info");
+			let settled = false;
+			let isStarted = false;
+			let mediaElement = null;
+			let checkInterval;
+			let cancelQualitySwitch = null;
+			const formatTime = (secs) => {
+				if (!secs || isNaN(secs)) return "00:00";
+				return `${Math.floor(secs / 60).toString().padStart(2, "0")}:${Math.floor(secs % 60).toString().padStart(2, "0")}`;
+			};
+			const onTimeUpdate = () => {
+				if (!mediaElement) return;
+				const cur = mediaElement.currentTime || 0;
+				const dur = mediaElement.duration || 0;
+				const pct = dur > 0 ? Math.min(100, cur / dur * 100) : 0;
+				store.updateProgress({
+					title: mediaType === "video" ? "视频播放任务点" : "音频播放任务点",
+					percent: Math.round(pct * 10) / 10,
+					currentTime: formatTime(cur),
+					duration: formatTime(dur),
+					status: mediaElement.paused ? "paused" : "playing"
+				});
+			};
+			const cleanup = () => {
+				clearInterval(checkInterval);
+				try {
+					cancelQualitySwitch?.();
+				} catch {}
+				cancelQualitySwitch = null;
+				if (mediaElement) {
+					mediaElement.removeEventListener("timeupdate", onTimeUpdate);
+					mediaElement.removeEventListener("pause", onPause);
+					mediaElement.removeEventListener("ended", onEnded);
+				}
+				context.signal.removeEventListener("abort", onAbort);
+			};
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				store.updateProgress({
+					percent: 100,
+					status: "finished"
+				});
+				try {
+					mediaElement?.pause();
+				} catch {}
+				resolve();
+			};
+			const fail = (error) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				reject(error);
+			};
+			const onAbort = () => finish();
+			const onPause = async () => {
+				if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
+				const jitterDelay = getHumanJitterDelay(store.config.randomDelayBase, store.config.randomDelayJitter);
+				store.addLog(`检测到媒体被暂停，将在 ${(jitterDelay / 1e3).toFixed(1)} 秒后自动恢复播放`, "warning");
+				try {
+					await sleep(jitterDelay, context.signal);
+				} catch {
+					return finish();
+				}
+				if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
+				try {
+					await mediaElement?.play();
+				} catch (e) {
+					fail(e);
+				}
+			};
+			const onEnded = () => {
+				if (context.isCurrent()) store.addLog(`${mediaType === "video" ? "视频" : "音频"}播放完毕，等待后台状态入库`, "info");
+				finish();
+			};
+			context.signal.addEventListener("abort", onAbort, { once: true });
+			checkInterval = window.setInterval(async () => {
+				if (settled) return;
+				if (!context.isCurrent()) return finish();
+				if (isFinishedTask(iframe)) {
+					store.addLog(`${mediaType === "video" ? "视频" : "音频"}任务点官方确认完成`, "success");
+					return finish();
+				}
+				if (!isStarted) {
+					mediaElement = iframeDocument.querySelector(mediaType);
+					if (mediaElement) {
+						if (mediaElement.duration > 0 && mediaElement.currentTime >= mediaElement.duration - 1) {
+							store.addLog(`${mediaType === "video" ? "视频" : "音频"}媒体已处于完播状态`, "success");
+							return finish();
+						}
+						isStarted = true;
+						try {
+							mediaElement.playbackRate = 1;
+							mediaElement.muted = true;
+							try {
+								if (mediaType === "video") {
+									cancelQualitySwitch?.();
+									cancelQualitySwitch = scheduleLowestQualitySwitch(mediaElement, { signal: context.signal });
+								}
+							} catch {}
+							store.addLog("启动 1.0x 原速静音播放，已就绪", "info");
+							await mediaElement.play();
+							if (settled || !context.isCurrent() || isFinishedTask(iframe)) return finish();
+							mediaElement.addEventListener("timeupdate", onTimeUpdate);
+							mediaElement.addEventListener("pause", onPause);
+							mediaElement.addEventListener("ended", onEnded);
+							if (mediaElement.ended) onEnded();
+						} catch (err) {
+							store.addLog(`自动播放被浏览器策略限制，将在重试: ${String(err)}`, "warning");
+							isStarted = false;
+						}
+					}
+				} else if (mediaElement) {
+					if (mediaElement.duration > 0 && mediaElement.currentTime >= mediaElement.duration - 1) {
+						store.addLog(`${mediaType === "video" ? "视频" : "音频"}媒体已处于完播状态`, "success");
+						return finish();
+					}
+				}
+			}, 1500);
+			if (!context.isCurrent()) finish();
+		});
+	};
+	var readDocumentTask = async (iframeWindow, context) => {
+		store.addLog("发现文档/课件任务点，开始自动浏览", "info");
+		const doc = iframeWindow.document;
+		const viewerFrame = doc.querySelector("#panView");
+		const targetDoc = viewerFrame?.contentDocument || doc;
+		const targetWin = viewerFrame?.contentWindow || iframeWindow;
+		const scrollDown = () => {
+			try {
+				const scrollHeight = Math.max(targetDoc.body?.scrollHeight || 0, targetDoc.documentElement?.scrollHeight || 0);
+				targetWin.scrollTo({
+					top: scrollHeight,
+					behavior: "smooth"
+				});
+			} catch {}
+		};
+		scrollDown();
+		const delayMs = Math.max(4e3, getHumanJitterDelay(store.config.randomDelayBase, store.config.randomDelayJitter));
+		try {
+			await sleep(delayMs, context.signal);
+		} catch {
+			return;
+		}
+		if (!context.isCurrent()) return;
+		scrollDown();
+		store.addLog("文档阅读完成", "success");
+	};
 	var Typr = {
 		parse: function(r) {
 			var e = function(r, e, a, t) {
@@ -30730,6 +31108,7 @@ input:checked + .toggle-slider:before {
 			try {
 				const r = el.getBoundingClientRect?.();
 				const hasArea = Boolean(r && r.width >= 32 && r.height >= 32);
+				if ((el.tagName || "").toUpperCase() === "IFRAME") return !hasArea;
 				const childCount = el.children?.length ?? 0;
 				const txt = getNormalizedText(el);
 				if (hasArea && (childCount > 0 || txt.length > 0)) return false;
@@ -30964,9 +31343,9 @@ input:checked + .toggle-slider:before {
 	};
 	var solveZhihuishuPopupTest = async (doc, signal, isCurrent, timing) => {
 		if (!findVisiblePopupTestDialog(doc)) return false;
-		const fastMode = isRealBrowserDom();
-		const reactionDelay = fastMode ? 0 : timing?.reactionDelayMs ?? 1500 + Math.random() * 2500;
-		store.addLog(fastMode ? "检测到智慧树随堂弹题，快速模式下直接作答..." : "检测到智慧树随堂弹题，正在模拟阅读题目...", "info");
+		const directAnswer = timing?.directAnswer ?? isRealBrowserDom();
+		const reactionDelay = timing?.reactionDelayMs ?? (directAnswer ? 1200 + Math.random() * 1300 : 1500 + Math.random() * 2500);
+		store.addLog(directAnswer ? "检测到智慧树随堂弹题，将在短暂停顿后直接作答..." : "检测到智慧树随堂弹题，正在模拟阅读题目...", "info");
 		if (reactionDelay > 0) try {
 			await sleep(reactionDelay, signal);
 		} catch {
@@ -30977,7 +31356,7 @@ input:checked + .toggle-slider:before {
 		if (!activeDialog) return false;
 		const tabItems = Array.from(activeDialog.querySelectorAll(".topic-num-item")).filter((tab) => !isElementOrAncestorHidden(tab, doc));
 		const totalTabs = tabItems.length > 0 ? Math.min(tabItems.length, 10) : 1;
-		const clickIntervalMs = fastMode ? 10 : timing ? 20 : 250;
+		const clickIntervalMs = timing ? 20 : directAnswer ? 180 : 250;
 		for (let qIdx = 0; qIdx < totalTabs; qIdx++) {
 			if (!isCurrent() || signal.aborted) return false;
 			if (tabItems.length > 0) {
@@ -31009,7 +31388,7 @@ input:checked + .toggle-slider:before {
 					options: parsedOptions.map((o) => o.rawText),
 					status: "searching"
 				};
-				const shouldSolve = !fastMode && store.config.aiApiKey.trim();
+				const shouldSolve = !directAnswer && Boolean(store.config.aiApiKey.trim());
 				let answers = [];
 				if (shouldSolve) {
 					try {
@@ -31019,7 +31398,7 @@ input:checked + .toggle-slider:before {
 					}
 					if (!isCurrent() || signal.aborted) return false;
 				}
-				if ((!answers || answers.length === 0) && !fastMode) answers = matchFallbackAnswer(cleanTitle || rawTitle, parsedOptions.map((o) => o.rawText), qIdx + 1);
+				if ((!answers || answers.length === 0) && !directAnswer) answers = matchFallbackAnswer(cleanTitle || rawTitle, parsedOptions.map((o) => o.rawText), qIdx + 1);
 				let matchedOptions = selectBestOptions(parsedOptions, answers, qType);
 				if (matchedOptions.length === 0) matchedOptions = [parsedOptions[0]];
 				for (const optItem of matchedOptions) {
@@ -31086,7 +31465,7 @@ input:checked + .toggle-slider:before {
 				store.addLog(`智慧树弹题第 ${qIdx + 1} 题已作答: [${matchedOptions.map((o) => o.letter).join(", ")}]`, "success");
 			}
 		}
-		const closeDelay = fastMode ? 0 : timing?.closeDelayMs ?? 800 + Math.random() * 700;
+		const closeDelay = timing?.closeDelayMs ?? (directAnswer ? 600 + Math.random() * 600 : 800 + Math.random() * 700);
 		if (closeDelay > 0) try {
 			await sleep(closeDelay, signal);
 		} catch {
@@ -31094,7 +31473,7 @@ input:checked + .toggle-slider:before {
 		}
 		if (!isCurrent() || signal.aborted) return false;
 		const primaryBtn = findPopupCloseButton(findVisiblePopupTestDialog(doc) || activeDialog, doc, { postSubmit: false });
-		const verifyCloseDelay = fastMode ? 60 : timing?.verifyCloseDelayMs ?? 350;
+		const verifyCloseDelay = timing?.verifyCloseDelayMs ?? (directAnswer ? 300 : 350);
 		if (primaryBtn) {
 			recordZhihuishuFlightEvent("点击随堂弹题主按钮", describeClickTarget(primaryBtn), doc);
 			const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || "").replace(/\s+/g, "");
@@ -31549,6 +31928,7 @@ input:checked + .toggle-slider:before {
 			let isHandlingFinish = false;
 			let isRecoveringPause = false;
 			let isWaitingForCaptcha = false;
+			let isExitingCaptchaWait = false;
 			let captchaTitleTimer = null;
 			let savedDocTitle = null;
 			let captchaWaitStartedAt = 0;
@@ -31560,7 +31940,7 @@ input:checked + .toggle-slider:before {
 			let startedActiveEl = null;
 			let startedIconFingerprint = "";
 			let lessonStartedAt = Date.now();
-			const ACTIVE_TRUST_GRACE_MS = 9e4;
+			const ACTIVE_TRUST_GRACE_MS = 15e3;
 			let videoElement = null;
 			let checkInterval;
 			const restoreCaptchaTitle = () => {
@@ -31706,53 +32086,75 @@ input:checked + .toggle-slider:before {
 				});
 				store.setCourseRunning(false);
 				store.addLog(`等待安全验证已超过 ${mins} 分钟仍未通过，已自动停止刷课以免长时间停在验证页被平台判定异常。请手动完成验证后点击【开始刷课】继续。`, "error");
+				finish(true);
 				return true;
 			};
 			const exitCaptchaWait = async () => {
-				if (!isWaitingForCaptcha) return;
-				isWaitingForCaptcha = false;
-				captchaGoneStrikes = 0;
-				captchaWaitStartedAt = 0;
-				restoreCaptchaTitle();
-				recordZhihuishuFlightEvent("安全验证弹窗已关闭", getLessonTitle(), doc);
-				store.addLog("安全验证弹窗已确认关闭，正在自动恢复 1.0x 原速播放...", "success");
-				const fmt = (secs) => {
-					if (!secs || isNaN(secs)) return "00:00";
-					return `${Math.floor(secs / 60).toString().padStart(2, "0")}:${Math.floor(secs % 60).toString().padStart(2, "0")}`;
-				};
-				const resumeClock = () => {
-					try {
-						const cur = videoElement?.currentTime || 0;
-						const dur = videoElement?.duration || 0;
-						store.updateProgress({
-							title: getLessonTitle(),
-							currentTime: fmt(cur),
-							duration: fmt(dur)
-						});
-					} catch {}
-				};
-				if (!settled && !isHandlingFinish && context.isCurrent() && !context.signal.aborted && videoElement && videoElement.paused && !isCurrentVideoFinished()) try {
-					videoElement.playbackRate = 1;
-					videoElement.muted = true;
-					await videoElement.play();
-					captchaResumeFailures = 0;
-					if (!settled) {
-						store.updateProgress({ status: "playing" });
-						resumeClock();
+				if (!isWaitingForCaptcha || isExitingCaptchaWait) return;
+				isExitingCaptchaWait = true;
+				try {
+					restoreCaptchaTitle();
+					if (captchaResumeFailures === 0) {
+						recordZhihuishuFlightEvent("安全验证弹窗已关闭", getLessonTitle(), doc);
+						store.addLog("安全验证弹窗已确认关闭，正在自动恢复 1.0x 原速播放...", "success");
 					}
-				} catch (err) {
-					captchaResumeFailures += 1;
-					if (captchaResumeFailures >= 3) {
-						store.setCourseRunning(false);
-						store.updateProgress({
-							status: "paused",
-							currentTime: "恢复播放失败"
-						});
-						recordZhihuishuFlightEvent("验证后恢复播放连续失败", String(err), doc);
-						store.addLog(`安全验证通过后连续 ${captchaResumeFailures} 次恢复播放失败，已停止自动恢复以免反复 play() 触发风控。请手动点击播放器继续播放: ${String(err)}`, "error");
-					} else store.addLog(`安全验证通过后恢复播放失败，将在下次轮询重试: ${String(err)}`, "warning");
+					const fmt = (secs) => {
+						if (!secs || isNaN(secs)) return "00:00";
+						return `${Math.floor(secs / 60).toString().padStart(2, "0")}:${Math.floor(secs % 60).toString().padStart(2, "0")}`;
+					};
+					const resumeClock = () => {
+						try {
+							const cur = videoElement?.currentTime || 0;
+							const dur = videoElement?.duration || 0;
+							store.updateProgress({
+								title: getLessonTitle(),
+								currentTime: fmt(cur),
+								duration: fmt(dur)
+							});
+						} catch {}
+					};
+					if (!settled && !isHandlingFinish && context.isCurrent() && !context.signal.aborted && videoElement && videoElement.paused && !isCurrentVideoFinished()) try {
+						videoElement.playbackRate = 1;
+						videoElement.muted = true;
+						await videoElement.play();
+						isWaitingForCaptcha = false;
+						captchaGoneStrikes = 0;
+						captchaWaitStartedAt = 0;
+						captchaResumeFailures = 0;
+						if (!settled) {
+							store.updateProgress({ status: "playing" });
+							resumeClock();
+						}
+					} catch (err) {
+						captchaResumeFailures += 1;
+						if (captchaResumeFailures >= 3) {
+							isWaitingForCaptcha = false;
+							captchaGoneStrikes = 0;
+							captchaWaitStartedAt = 0;
+							store.setCourseRunning(false);
+							store.updateProgress({
+								status: "paused",
+								currentTime: "恢复播放失败"
+							});
+							recordZhihuishuFlightEvent("验证后恢复播放连续失败", String(err), doc);
+							store.addLog(`安全验证通过后连续 ${captchaResumeFailures} 次恢复播放失败，已停止自动恢复以免反复 play() 触发风控。请手动点击播放器继续播放: ${String(err)}`, "error");
+							finish(true);
+						} else {
+							captchaWaitStartedAt = 0;
+							captchaGoneStrikes = 1;
+							store.addLog(`安全验证通过后恢复播放失败，将在下次轮询重试: ${String(err)}`, "warning");
+						}
+					}
+					else {
+						isWaitingForCaptcha = false;
+						captchaGoneStrikes = 0;
+						captchaWaitStartedAt = 0;
+						captchaResumeFailures = 0;
+						if (!settled) resumeClock();
+					}
+				} finally {
+					isExitingCaptchaWait = false;
 				}
-				else if (!settled) resumeClock();
 			};
 			const popupAttemptMap = new WeakMap();
 			const popupSigAttempts = new Map();
@@ -31841,6 +32243,19 @@ input:checked + .toggle-slider:before {
 				vid.removeEventListener("ended", onEnded);
 			};
 			const hostWin = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+			let cancelQualitySwitch = null;
+			const triggerLowestQuality = (vid) => {
+				if (!vid) return;
+				try {
+					cancelQualitySwitch?.();
+					cancelQualitySwitch = scheduleLowestQualitySwitch(vid, {
+						signal: context.signal,
+						onSwitched: (q) => {
+							recordZhihuishuFlightEvent("已切换最低画质", `engine=${q.engine ?? "?"} label=${q.label ?? q.height ?? "?"} 档数=${q.levelCount}`, doc);
+						}
+					});
+				} catch {}
+			};
 			let unloadRecorded = false;
 			const onPageUnload = () => {
 				if (unloadRecorded) return;
@@ -31852,13 +32267,15 @@ input:checked + .toggle-slider:before {
 				hostWin?.addEventListener?.("pagehide", onPageUnload);
 			} catch {}
 			let maskObserver = null;
-			const MASK_NODE_RE = /mask|overlay|dialog|modal|popup|verify|captcha|yidun|geetest|nc_|slide|shade|cover|loading/i;
+			const MASK_NODE_RE = /mask|overlay|dialog|modal|popup|verify|captcha|yidun|geetest|nc_|slide/i;
+			const CAPTCHA_NODE_HINT_RE = /verify|captcha|yidun|geetest|nc_/i;
 			const looksLikeMaskNode = (node) => {
 				if (!node || node.nodeType !== 1) return false;
 				const el = node;
 				if (typeof el.closest === "function" && el.closest("kasa-helper-panel, .kasa-card")) return false;
 				const cls = getElementClassString(el);
 				const id = String(el.id || "");
+				if (typeof el.closest === "function" && el.closest(".video-js, .vjs-control-bar, .vjs-loading-spinner") && !CAPTCHA_NODE_HINT_RE.test(cls) && !CAPTCHA_NODE_HINT_RE.test(id)) return false;
 				return MASK_NODE_RE.test(cls) || MASK_NODE_RE.test(id);
 			};
 			try {
@@ -31891,6 +32308,10 @@ input:checked + .toggle-slider:before {
 			recordZhihuishuFlightEvent("初始化智慧树视频挂机", getLessonTitle(), doc);
 			const cleanup = () => {
 				clearInterval(checkInterval);
+				try {
+					cancelQualitySwitch?.();
+				} catch {}
+				cancelQualitySwitch = null;
 				restoreCaptchaTitle();
 				detachVideoListeners(videoElement);
 				context.signal.removeEventListener("abort", onAbort);
@@ -32088,31 +32509,34 @@ input:checked + .toggle-slider:before {
 			const MASK_OBSERVE_WINDOW_MS = 8e3;
 			const hasRecentMaskMutation = () => maskMutationAt > 0 && Date.now() - maskMutationAt <= 3e3;
 			const recheckBeforeResume = async () => {
+				if (settled || !context.isCurrent() || context.signal.aborted) return false;
 				if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
 				if (hasRecentMaskMutation() && isRealBrowserDom(doc)) {
 					store.addLog("检测到页面刚出现遮挡层，暂停自动恢复，先观察 8 秒等待验证弹窗渲染", "warning");
 					const observeUntil = Date.now() + MASK_OBSERVE_WINDOW_MS;
 					while (Date.now() < observeUntil) {
-						if (settled || !context.isCurrent() || context.signal.aborted) return true;
+						if (settled || !context.isCurrent() || context.signal.aborted) return false;
 						if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
 						try {
 							await sleep(RECHECK_STEP_MS, context.signal);
 						} catch {
-							return true;
+							return false;
 						}
 					}
+					if (settled || !context.isCurrent() || context.signal.aborted) return false;
 					return findVisibleZhihuishuCaptchaDialog(doc) !== null;
 				}
 				const stepMs = isRealBrowserDom(doc) ? RECHECK_STEP_MS : 0;
 				for (let i = 0; i < RECHECK_ROUNDS; i++) {
-					if (settled || !context.isCurrent() || context.signal.aborted) return true;
+					if (settled || !context.isCurrent() || context.signal.aborted) return false;
 					if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
 					if (i < 1) try {
 						await sleep(stepMs, context.signal);
 					} catch {
-						return true;
+						return false;
 					}
 				}
+				if (settled || !context.isCurrent() || context.signal.aborted) return false;
 				return findVisibleZhihuishuCaptchaDialog(doc) !== null;
 			};
 			const onPause = async () => {
@@ -32137,8 +32561,10 @@ input:checked + .toggle-slider:before {
 					} catch {
 						return finish(true);
 					}
-					if (settled || !context.isCurrent()) return finish(true);
-					if (await recheckBeforeResume()) {
+					if (settled || !context.isCurrent() || context.signal.aborted) return finish(true);
+					const captchaDetected = await recheckBeforeResume();
+					if (settled || !context.isCurrent() || context.signal.aborted) return finish(true);
+					if (captchaDetected) {
 						enterCaptchaWait();
 						return;
 					}
@@ -32192,6 +32618,7 @@ input:checked + .toggle-slider:before {
 								videoElement.addEventListener("pause", onPause);
 								videoElement.addEventListener("ended", onEnded);
 							} catch {}
+							triggerLowestQuality(videoElement);
 							store.addLog("[切集重绑] 检测到播放器节点已更换，已重新绑定监听", "info");
 						}
 					}
@@ -32272,6 +32699,7 @@ input:checked + .toggle-slider:before {
 							startedActiveEl = findCurrentZhihuishuPlayElement(doc);
 							startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
 							lessonStartedAt = Date.now();
+							triggerLowestQuality(videoElement);
 							try {
 								videoElement.playbackRate = 1;
 								videoElement.muted = true;

@@ -17,6 +17,7 @@ import {
 import { awaitSideEffectSlot, resetPacingState } from '../core/pacing';
 import { getAllNestedIframes } from '../core/iframe';
 import { findCaptchaFrameInDocument, getCapturedShadowRoots } from '../core/shadow-capture';
+import { scheduleLowestQualitySwitch } from '../core/video-quality';
 import { IframeContext, Question } from '../types';
 import { queryAiAnswer } from './ai-solver/client';
 import {
@@ -1686,22 +1687,26 @@ export const solveZhihuishuPopupTest = async (
   doc: Document,
   signal: AbortSignal,
   isCurrent: () => boolean,
-  timing?: { reactionDelayMs?: number; closeDelayMs?: number; verifyCloseDelayMs?: number }
+  timing?: {
+    reactionDelayMs?: number;
+    closeDelayMs?: number;
+    verifyCloseDelayMs?: number;
+    directAnswer?: boolean;
+  }
 ): Promise<boolean> => {
   const initialDialog = findVisiblePopupTestDialog(doc);
   if (!initialDialog) return false;
 
-  // 随堂弹题不计入成绩，任意作答即可通过，因此默认直接作答：
-  // 跳过 AI 求解与拟人延时，每题选第一项并提交。
-  //
-  // 例外：单元测试需要用 mock 验证"按答案选指定选项""异步防反选"等契约，
-  // 因此非真实浏览器环境下保持完整求解流程。
-  const fastMode = isRealBrowserDom();
+  // 随堂弹题不计入成绩，任意作答即可通过，因此真实浏览器默认直接作答（不调 AI、选第一项提交），
+  // 但仍保留拟人阅读与提交停顿，避免 0ms 秒答触发反自动化风控。
+  // 单元测试默认保持完整求解流程，也可通过 timing.directAnswer=true 显式测试直接作答路径。
+  const directAnswer = timing?.directAnswer ?? isRealBrowserDom();
 
-  const reactionDelay = fastMode ? 0 : (timing?.reactionDelayMs ?? (1500 + Math.random() * 2500));
+  const reactionDelay =
+    timing?.reactionDelayMs ?? (directAnswer ? 1200 + Math.random() * 1300 : 1500 + Math.random() * 2500);
   store.addLog(
-    fastMode
-      ? '检测到智慧树随堂弹题，快速模式下直接作答...'
+    directAnswer
+      ? '检测到智慧树随堂弹题，将在短暂停顿后直接作答...'
       : '检测到智慧树随堂弹题，正在模拟阅读题目...',
     'info'
   );
@@ -1722,7 +1727,7 @@ export const solveZhihuishuPopupTest = async (
     (tab) => !isElementOrAncestorHidden(tab, doc)
   );
   const totalTabs = tabItems.length > 0 ? Math.min(tabItems.length, 10) : 1;
-  const clickIntervalMs = fastMode ? 10 : timing ? 20 : 250;
+  const clickIntervalMs = timing ? 20 : directAnswer ? 180 : 250;
 
   for (let qIdx = 0; qIdx < totalTabs; qIdx++) {
     if (!isCurrent() || signal.aborted) return false;
@@ -1775,7 +1780,7 @@ export const solveZhihuishuPopupTest = async (
 
       // 随堂弹题不影响成绩，因此默认直接选第一项并提交，不调用 AI。
       // 仅在配置了 AI Key 且非"直接作答"环境时才走求解流程（保留给作业/考试复用）。
-      const shouldSolve = !fastMode && store.config.aiApiKey.trim();
+      const shouldSolve = !directAnswer && Boolean(store.config.aiApiKey.trim());
 
       let answers: string[] = [];
       if (shouldSolve) {
@@ -1787,7 +1792,7 @@ export const solveZhihuishuPopupTest = async (
         if (!isCurrent() || signal.aborted) return false;
       }
 
-      if ((!answers || answers.length === 0) && !fastMode) {
+      if ((!answers || answers.length === 0) && !directAnswer) {
         answers = matchFallbackAnswer(
           cleanTitle || rawTitle,
           parsedOptions.map((o) => o.rawText),
@@ -1888,7 +1893,8 @@ export const solveZhihuishuPopupTest = async (
     }
   }
 
-  const closeDelay = fastMode ? 0 : (timing?.closeDelayMs ?? (800 + Math.random() * 700));
+  const closeDelay =
+    timing?.closeDelayMs ?? (directAnswer ? 600 + Math.random() * 600 : 800 + Math.random() * 700);
   if (closeDelay > 0) {
     try {
       await sleep(closeDelay, signal);
@@ -1900,7 +1906,7 @@ export const solveZhihuishuPopupTest = async (
 
   const dialogToClose = findVisiblePopupTestDialog(doc) || activeDialog;
   const primaryBtn = findPopupCloseButton(dialogToClose, doc, { postSubmit: false });
-  const verifyCloseDelay = fastMode ? 60 : (timing?.verifyCloseDelayMs ?? 350);
+  const verifyCloseDelay = timing?.verifyCloseDelayMs ?? (directAnswer ? 300 : 350);
   if (primaryBtn) {
     recordZhihuishuFlightEvent('点击随堂弹题主按钮', describeClickTarget(primaryBtn), doc);
     const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || '').replace(/\s+/g, '');
@@ -2692,9 +2698,9 @@ export const playZhihuishuVideoTask = async (
     let maskMutationAt = 0;
     let startedActiveEl: HTMLElement | null = null;
     let startedIconFingerprint = '';
-    /** 本节开始信任目录标记的时间基准，用于避免视频卡在 0 时永久压制完成判定 */
+    /** 本节开始信任目录标记的时间基准，用于避免切集瞬间旧高亮残留误判，又不拖慢已看 95% 补播的提前切集 */
     let lessonStartedAt = Date.now();
-    const ACTIVE_TRUST_GRACE_MS = 90_000;
+    const ACTIVE_TRUST_GRACE_MS = 15_000;
     let videoElement: HTMLVideoElement | null = null;
     let checkInterval: ReturnType<typeof setInterval>;
 
@@ -3197,6 +3203,23 @@ export const playZhihuishuVideoTask = async (
     };
 
     const hostWin: any = (doc as any)?.defaultView || (typeof window !== 'undefined' ? window : null);
+    let cancelQualitySwitch: (() => void) | null = null;
+    const triggerLowestQuality = (vid: HTMLVideoElement | null) => {
+      if (!vid) return;
+      try {
+        cancelQualitySwitch?.();
+        cancelQualitySwitch = scheduleLowestQualitySwitch(vid, {
+          signal: context.signal,
+          onSwitched: (q) => {
+            recordZhihuishuFlightEvent(
+              '已切换最低画质',
+              `engine=${q.engine ?? '?'} label=${q.label ?? q.height ?? '?'} 档数=${q.levelCount}`,
+              doc
+            );
+          }
+        });
+      } catch {}
+    };
     let unloadRecorded = false;
     const onPageUnload = () => {
       if (unloadRecorded) return;
@@ -3271,6 +3294,10 @@ export const playZhihuishuVideoTask = async (
 
     const cleanup = () => {
       clearInterval(checkInterval);
+      try {
+        cancelQualitySwitch?.();
+      } catch {}
+      cancelQualitySwitch = null;
       restoreCaptchaTitle();
       detachVideoListeners(videoElement);
       context.signal.removeEventListener('abort', onAbort);
@@ -3803,6 +3830,7 @@ export const playZhihuishuVideoTask = async (
               videoElement.addEventListener('pause', onPause);
               videoElement.addEventListener('ended', onEnded);
             } catch {}
+            triggerLowestQuality(videoElement);
             store.addLog('[切集重绑] 检测到播放器节点已更换，已重新绑定监听', 'info');
           }
         }
@@ -3930,6 +3958,9 @@ export const playZhihuishuVideoTask = async (
             startedActiveEl = findCurrentZhihuishuPlayElement(doc);
             startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
             lessonStartedAt = Date.now();
+
+            // 每节开始播放时调度切到最低画质（含 m3u8 就绪后异步补检）：降低带宽占用，减少卡顿暂停
+            triggerLowestQuality(videoElement);
             try {
               // Strictly enforce 1.0x original playback rate and muted autoplay
               videoElement.playbackRate = 1.0;
