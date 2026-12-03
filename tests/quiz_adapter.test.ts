@@ -10729,6 +10729,53 @@ C 是温迪（风神巴巴托斯）
         assert.equal(resVjs5B.ok, true);
         assert.deepEqual(receivedTechArg, { IWillNotUseThisInPlugins: true });
         assert.equal(hlsTechOpt.currentLevel, 1);
+
+        // 9. 智慧树直链 MP4 清晰度控件 (.definiLines .switchLine)：480P / 720P 自动点选最低档，已激活时不重复点击
+        let bqClicks = 0;
+        let gqClicks = 0;
+        let bqActive = false;
+        const bqEl: any = {
+          className: 'line1bq switchLine',
+          innerText: '480P',
+          textContent: '480P',
+          classList: { contains: (c: string) => c === 'active' && bqActive },
+          closest: () => null,
+          click: () => {
+            bqClicks++;
+            bqActive = true;
+          }
+        };
+        const gqEl: any = {
+          className: 'line1gq switchLine active',
+          innerText: '720P',
+          textContent: '720P',
+          classList: { contains: (c: string) => c === 'active' && !bqActive },
+          closest: () => null,
+          click: () => {
+            gqClicks++;
+          }
+        };
+        const definiVideo: any = {
+          currentSrc: 'https://wsvideo.zhihuishu.com/course_720.mp4',
+          ownerDocument: {
+            querySelectorAll: (sel: string) => (sel.includes('definiLines') ? [gqEl, bqEl] : [])
+          }
+        };
+        const resDefini1 = switchToLowestQuality(definiVideo, { forceInTest: true });
+        assert.equal(resDefini1.ok, true);
+        assert.equal(resDefini1.engine, 'definiLines');
+        assert.equal(resDefini1.height, 480);
+        assert.equal(resDefini1.levelCount, 2);
+        assert.equal(resDefini1.alreadyLowest, false);
+        assert.equal(bqClicks, 1, '应点击最低档 480P (.line1bq)');
+        assert.equal(gqClicks, 0);
+
+        // 切完后 src 变为 _480.mp4 且 480P 已 active：应识别为已是最低画质且不再重复点击
+        definiVideo.currentSrc = 'https://wsvideo.zhihuishu.com/course_480.mp4';
+        const resDefini2 = switchToLowestQuality(definiVideo, { forceInTest: true });
+        assert.equal(resDefini2.ok, true);
+        assert.equal(resDefini2.alreadyLowest, true);
+        assert.equal(bqClicks, 1, '已是最低档时绝不可重复点击');
       } finally {
         (globalThis as any).unsafeWindow = prevUnsafeWindow;
         resetQualityState();

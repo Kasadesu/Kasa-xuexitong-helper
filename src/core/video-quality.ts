@@ -21,6 +21,7 @@ export type QualitySwitchEngine =
   | 'qualityLevels'
   | 'vhsRepresentations'
   | 'resolutionSwitcher'
+  | 'definiLines'
   | 'none';
 
 export interface QualitySwitchResult {
@@ -33,6 +34,8 @@ export interface QualitySwitchResult {
   engine?: QualitySwitchEngine;
   /** 选中的档位文案 */
   label?: string;
+  /** 当前是否本就处于最低档 */
+  alreadyLowest?: boolean;
   /** 失败原因 */
   reason?: string;
 }
@@ -319,7 +322,7 @@ const trySwitchViaQualityLevels = (player: any): QualitySwitchResult | null => {
 
 const trySwitchViaVhsRepresentations = (player: any): QualitySwitchResult | null => {
   const tech = getTech(player);
-  const vhs = unwrapObj(tech?.vhs || player?.vhs || null);
+  const vhs = unwrapObj(tech?.vhs || player?.vhs || tech?.hls || player?.hls || null);
   if (!vhs || typeof vhs.representations !== 'function') return null;
 
   let reps: any[] = [];
@@ -381,6 +384,111 @@ const trySwitchViaResolutionSwitcher = (player: any): QualitySwitchResult | null
   }
 };
 
+const isDefiniItemActive = (el: any): boolean => {
+  try {
+    if (el?.classList?.contains?.('active') || el?.classList?.contains?.('is-active') || el?.classList?.contains?.('selected')) {
+      return true;
+    }
+    const cls = typeof el?.className === 'string' ? el.className : '';
+    return /(?:^|\s)(?:active|is-active|selected|cur)(?:\s|$)/i.test(cls);
+  } catch {
+    return false;
+  }
+};
+
+const rankDefiniCandidate = (el: any): { score: number; height: number | null; label: string } => {
+  const rawText = String(el?.innerText || el?.textContent || '').replace(/\s+/g, '').trim();
+  const cls = typeof el?.className === 'string' ? el.className.toLowerCase() : '';
+  const combined = `${rawText.toLowerCase()} ${cls}`;
+
+  const pMatch = rawText.match(/(\d{3,4})\s*[pP]/);
+  if (pMatch) {
+    const h = Number(pMatch[1]);
+    return { score: h, height: h, label: rawText || `${h}P` };
+  }
+  const numOnly = rawText.match(/^(\d{3,4})$/);
+  if (numOnly) {
+    const h = Number(numOnly[1]);
+    return { score: h, height: h, label: `${h}P` };
+  }
+  if (/流畅|省流|极速|低清|line1lc/.test(combined)) {
+    return { score: 240, height: null, label: rawText || '流畅' };
+  }
+  if (/标清|普通|line1bq/.test(combined)) {
+    return { score: 480, height: null, label: rawText || '标清' };
+  }
+  if (/高清|line1gq/.test(combined)) {
+    return { score: 720, height: null, label: rawText || '高清' };
+  }
+  if (/超清|蓝光|原画|line1cq|4k|2k/.test(combined)) {
+    return { score: 1080, height: null, label: rawText || '超清' };
+  }
+  return { score: 900, height: null, label: rawText || '最低档' };
+};
+
+/** 智慧树直链 MP4 播放器清晰度控件（.definiLines .switchLine，如 line1bq=480P / line1gq=720P） */
+const trySwitchViaDefiniLines = (videoEl: HTMLMediaElement): QualitySwitchResult | null => {
+  try {
+    const rawEl: any = videoEl as any;
+    const scopeRoot: any =
+      rawEl?.closest?.('.video-js, .videoArea, #vjs_container, .video-box') ||
+      rawEl?.ownerDocument ||
+      (typeof document !== 'undefined' ? document : null);
+    if (!scopeRoot || typeof scopeRoot.querySelectorAll !== 'function') return null;
+
+    const sel = '.definiLines .switchLine, .definiLines [class*="line1"], .definiBox .switchLine';
+    let nodes: any[] = Array.from(scopeRoot.querySelectorAll(sel));
+    if (nodes.length === 0 && rawEl?.ownerDocument && scopeRoot !== rawEl.ownerDocument) {
+      nodes = Array.from(rawEl.ownerDocument.querySelectorAll(sel));
+    }
+
+    const candidates: any[] = [];
+    for (const node of nodes) {
+      if (!node || candidates.includes(node)) continue;
+      if (typeof node.closest === 'function' && node.closest('kasa-helper-panel, .kasa-card')) {
+        continue;
+      }
+      candidates.push(node);
+    }
+    if (candidates.length === 0) return null;
+
+    let bestEl: any = null;
+    let bestRank: { score: number; height: number | null; label: string } | null = null;
+    for (const el of candidates) {
+      const rank = rankDefiniCandidate(el);
+      if (!bestRank || rank.score < bestRank.score) {
+        bestRank = rank;
+        bestEl = el;
+      }
+    }
+    if (!bestEl || !bestRank) return null;
+
+    if (isDefiniItemActive(bestEl)) {
+      return {
+        ok: true,
+        height: bestRank.height,
+        levelCount: candidates.length,
+        engine: 'definiLines',
+        label: bestRank.label,
+        alreadyLowest: true
+      };
+    }
+
+    if (typeof bestEl.click !== 'function') return null;
+    bestEl.click();
+    return {
+      ok: true,
+      height: bestRank.height,
+      levelCount: candidates.length,
+      engine: 'definiLines',
+      label: bestRank.label,
+      alreadyLowest: false
+    };
+  } catch {
+    return null;
+  }
+};
+
 /**
  * 尝试把指定 <video> 切到最低画质。
  * 按 <video> + src 幂等：同一集只切换一次，SPA 复用 <video> 换集后会重新触发。
@@ -400,16 +508,19 @@ export const switchToLowestQuality = (
     return { ...empty, reason: '本节已处理过' };
   }
 
-  const players = getPlayerCandidates(videoEl);
-  if (players.length === 0) {
-    const reason = '未取得播放器实例';
-    if (!options.silentFailureLog && lastFailureLogged !== reason) {
-      lastFailureLogged = reason;
-      store.addLog(`[画质] ${reason}，已跳过自动切换`, 'info');
-    }
-    return { ...empty, reason };
-  }
+  const commitSuccess = (res: QualitySwitchResult): QualitySwitchResult => {
+    switchedVideoSrcMap.set(videoEl, srcKey);
+    lastFailureLogged = '';
+    store.addLog(
+      res.alreadyLowest
+        ? `[画质] 当前已是最低画质（${res.label || '最低档'}，共 ${res.levelCount} 档，内核=${res.engine}）`
+        : `[画质] 已切换至最低画质（${res.label || '最低档'}，共 ${res.levelCount} 档，内核=${res.engine}）`,
+      'success'
+    );
+    return res;
+  };
 
+  const players = getPlayerCandidates(videoEl);
   for (const player of players) {
     const res =
       trySwitchViaHlsJs(player) ||
@@ -418,17 +529,17 @@ export const switchToLowestQuality = (
       trySwitchViaResolutionSwitcher(player);
 
     if (res && res.ok) {
-      switchedVideoSrcMap.set(videoEl, srcKey);
-      lastFailureLogged = '';
-      store.addLog(
-        `[画质] 已切换至最低画质（${res.label || '最低档'}，共 ${res.levelCount} 档，内核=${res.engine}）`,
-        'success'
-      );
-      return res;
+      return commitSuccess(res);
     }
   }
 
-  const reason = '未取得码率列表';
+  // 直链 MP4 清晰度控件兜底（如智慧树 .definiLines .switchLine）
+  const definiRes = trySwitchViaDefiniLines(videoEl);
+  if (definiRes && definiRes.ok) {
+    return commitSuccess(definiRes);
+  }
+
+  const reason = players.length === 0 ? '未取得播放器实例' : '未取得码率列表';
   if (!options.silentFailureLog && lastFailureLogged !== reason) {
     lastFailureLogged = reason;
     store.addLog(`[画质] ${reason}，已跳过自动切换`, 'info');

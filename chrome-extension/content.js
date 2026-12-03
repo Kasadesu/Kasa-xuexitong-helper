@@ -4192,7 +4192,8 @@ input:checked + .toggle-slider:before {
 		}
 	};
 	var trySwitchViaVhsRepresentations = (player) => {
-		const vhs = unwrapObj(getTech(player)?.vhs || player?.vhs || null);
+		const tech = getTech(player);
+		const vhs = unwrapObj(tech?.vhs || player?.vhs || tech?.hls || player?.hls || null);
 		if (!vhs || typeof vhs.representations !== "function") return null;
 		let reps = [];
 		try {
@@ -4243,6 +4244,110 @@ input:checked + .toggle-slider:before {
 			return null;
 		}
 	};
+	var isDefiniItemActive = (el) => {
+		try {
+			if (el?.classList?.contains?.("active") || el?.classList?.contains?.("is-active") || el?.classList?.contains?.("selected")) return true;
+			const cls = typeof el?.className === "string" ? el.className : "";
+			return /(?:^|\s)(?:active|is-active|selected|cur)(?:\s|$)/i.test(cls);
+		} catch {
+			return false;
+		}
+	};
+	var rankDefiniCandidate = (el) => {
+		const rawText = String(el?.innerText || el?.textContent || "").replace(/\s+/g, "").trim();
+		const cls = typeof el?.className === "string" ? el.className.toLowerCase() : "";
+		const combined = `${rawText.toLowerCase()} ${cls}`;
+		const pMatch = rawText.match(/(\d{3,4})\s*[pP]/);
+		if (pMatch) {
+			const h = Number(pMatch[1]);
+			return {
+				score: h,
+				height: h,
+				label: rawText || `${h}P`
+			};
+		}
+		const numOnly = rawText.match(/^(\d{3,4})$/);
+		if (numOnly) {
+			const h = Number(numOnly[1]);
+			return {
+				score: h,
+				height: h,
+				label: `${h}P`
+			};
+		}
+		if (/流畅|省流|极速|低清|line1lc/.test(combined)) return {
+			score: 240,
+			height: null,
+			label: rawText || "流畅"
+		};
+		if (/标清|普通|line1bq/.test(combined)) return {
+			score: 480,
+			height: null,
+			label: rawText || "标清"
+		};
+		if (/高清|line1gq/.test(combined)) return {
+			score: 720,
+			height: null,
+			label: rawText || "高清"
+		};
+		if (/超清|蓝光|原画|line1cq|4k|2k/.test(combined)) return {
+			score: 1080,
+			height: null,
+			label: rawText || "超清"
+		};
+		return {
+			score: 900,
+			height: null,
+			label: rawText || "最低档"
+		};
+	};
+	var trySwitchViaDefiniLines = (videoEl) => {
+		try {
+			const rawEl = videoEl;
+			const scopeRoot = rawEl?.closest?.(".video-js, .videoArea, #vjs_container, .video-box") || rawEl?.ownerDocument || (typeof document !== "undefined" ? document : null);
+			if (!scopeRoot || typeof scopeRoot.querySelectorAll !== "function") return null;
+			const sel = ".definiLines .switchLine, .definiLines [class*=\"line1\"], .definiBox .switchLine";
+			let nodes = Array.from(scopeRoot.querySelectorAll(sel));
+			if (nodes.length === 0 && rawEl?.ownerDocument && scopeRoot !== rawEl.ownerDocument) nodes = Array.from(rawEl.ownerDocument.querySelectorAll(sel));
+			const candidates = [];
+			for (const node of nodes) {
+				if (!node || candidates.includes(node)) continue;
+				if (typeof node.closest === "function" && node.closest("kasa-helper-panel, .kasa-card")) continue;
+				candidates.push(node);
+			}
+			if (candidates.length === 0) return null;
+			let bestEl = null;
+			let bestRank = null;
+			for (const el of candidates) {
+				const rank = rankDefiniCandidate(el);
+				if (!bestRank || rank.score < bestRank.score) {
+					bestRank = rank;
+					bestEl = el;
+				}
+			}
+			if (!bestEl || !bestRank) return null;
+			if (isDefiniItemActive(bestEl)) return {
+				ok: true,
+				height: bestRank.height,
+				levelCount: candidates.length,
+				engine: "definiLines",
+				label: bestRank.label,
+				alreadyLowest: true
+			};
+			if (typeof bestEl.click !== "function") return null;
+			bestEl.click();
+			return {
+				ok: true,
+				height: bestRank.height,
+				levelCount: candidates.length,
+				engine: "definiLines",
+				label: bestRank.label,
+				alreadyLowest: false
+			};
+		} catch {
+			return null;
+		}
+	};
 	var switchToLowestQuality = (videoEl, options = {}) => {
 		const empty = {
 			ok: false,
@@ -4259,28 +4364,20 @@ input:checked + .toggle-slider:before {
 			...empty,
 			reason: "本节已处理过"
 		};
+		const commitSuccess = (res) => {
+			switchedVideoSrcMap.set(videoEl, srcKey);
+			lastFailureLogged = "";
+			store.addLog(res.alreadyLowest ? `[画质] 当前已是最低画质（${res.label || "最低档"}，共 ${res.levelCount} 档，内核=${res.engine}）` : `[画质] 已切换至最低画质（${res.label || "最低档"}，共 ${res.levelCount} 档，内核=${res.engine}）`, "success");
+			return res;
+		};
 		const players = getPlayerCandidates(videoEl);
-		if (players.length === 0) {
-			const reason = "未取得播放器实例";
-			if (!options.silentFailureLog && lastFailureLogged !== reason) {
-				lastFailureLogged = reason;
-				store.addLog(`[画质] ${reason}，已跳过自动切换`, "info");
-			}
-			return {
-				...empty,
-				reason
-			};
-		}
 		for (const player of players) {
 			const res = trySwitchViaHlsJs(player) || trySwitchViaQualityLevels(player) || trySwitchViaVhsRepresentations(player) || trySwitchViaResolutionSwitcher(player);
-			if (res && res.ok) {
-				switchedVideoSrcMap.set(videoEl, srcKey);
-				lastFailureLogged = "";
-				store.addLog(`[画质] 已切换至最低画质（${res.label || "最低档"}，共 ${res.levelCount} 档，内核=${res.engine}）`, "success");
-				return res;
-			}
+			if (res && res.ok) return commitSuccess(res);
 		}
-		const reason = "未取得码率列表";
+		const definiRes = trySwitchViaDefiniLines(videoEl);
+		if (definiRes && definiRes.ok) return commitSuccess(definiRes);
+		const reason = players.length === 0 ? "未取得播放器实例" : "未取得码率列表";
 		if (!options.silentFailureLog && lastFailureLogged !== reason) {
 			lastFailureLogged = reason;
 			store.addLog(`[画质] ${reason}，已跳过自动切换`, "info");
