@@ -32231,7 +32231,7 @@ input:checked + .toggle-slider:before {
 		const startIdx = currentChapterIndex >= 0 ? currentChapterIndex + 1 : 0;
 		const maxExpands = options?.maxChapterExpands ?? 20;
 		const hasExplicitDelay = options?.expandDelayMs !== void 0;
-		const expandDelayMs = hasExplicitDelay ? options.expandDelayMs : Math.round(1800 + Math.random() * 800);
+		const expandDelayMs = hasExplicitDelay ? options.expandDelayMs : Math.round(2200 + Math.random() * 800);
 		let expandsDone = 0;
 		for (let i = startIdx; i < headers.length && expandsDone < maxExpands; i++) {
 			if (!isCurrent() || signal.aborted) return null;
@@ -32254,6 +32254,25 @@ input:checked + .toggle-slider:before {
 			}
 			await awaitSideEffectSlot("expand", { signal });
 			if (!isCurrent() || signal.aborted) return null;
+			const realDom = isRealBrowserDom(header);
+			if (realDom) {
+				try {
+					header.scrollIntoView?.({
+						block: "nearest",
+						behavior: "smooth"
+					});
+				} catch {
+					try {
+						header.scrollIntoView?.();
+					} catch {}
+				}
+				try {
+					await sleep(180, signal);
+				} catch {
+					return null;
+				}
+				if (!isCurrent() || signal.aborted) return null;
+			}
 			expandsDone++;
 			recordZhihuishuFlightEvent("点击展开章节", describeClickTarget(header), doc);
 			await clickLikeHuman(header, {
@@ -32261,6 +32280,46 @@ input:checked + .toggle-slider:before {
 				scrollIntoView: false
 			});
 			recordZhihuishuFlightEvent("展开章节点击取证", formatLastClickSample(), doc);
+			if (realDom) {
+				try {
+					await sleep(500, signal);
+				} catch {
+					return null;
+				}
+				if (!isCurrent() || signal.aborted) return null;
+				if (!isChapterExpanded(header, findZhihuishuAiLessonItems(doc))) {
+					try {
+						header.focus?.();
+						const KbdCtor = (header?.ownerDocument?.defaultView || (typeof window !== "undefined" ? window : null))?.KeyboardEvent || (typeof KeyboardEvent === "function" ? KeyboardEvent : null);
+						if (KbdCtor && typeof header.dispatchEvent === "function") header.dispatchEvent(new KbdCtor("keydown", {
+							key: "Enter",
+							code: "Enter",
+							keyCode: 13,
+							bubbles: true,
+							cancelable: true
+						}));
+					} catch {}
+					try {
+						await sleep(400, signal);
+					} catch {
+						return null;
+					}
+					if (!isCurrent() || signal.aborted) return null;
+				}
+				if (!isChapterExpanded(header, findZhihuishuAiLessonItems(doc))) {
+					await clickLikeHuman((typeof header.querySelector === "function" ? header.querySelector(".el-collapse-item__title, .chapter-first, .chapter-name") : null) || header, {
+						signal,
+						scrollIntoView: false
+					});
+					try {
+						await sleep(400, signal);
+					} catch {
+						return null;
+					}
+					if (!isCurrent() || signal.aborted) return null;
+				}
+				if (!isChapterExpanded(header, findZhihuishuAiLessonItems(doc))) store.addLog(`未能自动展开【${headerTitle}】（仍处于折叠态），如该章包含未完成视频请手动点开后继续`, "warning");
+			}
 			const findExpandedCandidate = () => {
 				const nextAfterExpand = findNextZhihuishuVideoItem(doc);
 				if (nextAfterExpand) return nextAfterExpand;

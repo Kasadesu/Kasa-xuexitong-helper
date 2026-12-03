@@ -1979,9 +1979,183 @@ export const solveZhihuishuPopupTest = async (
         if (!isCurrent() || signal.aborted) return false;
       }
     }
+
+    // Phase 3: 通用兜底——按钮找不到或点了无效时，用 Element UI 对话框的
+    // 标准关闭方式依次尝试。这些方式不依赖任何业务类名，通用性最好：
+    //   ① 点右上角关闭按钮（各种可能的选择器）
+    //   ② 点遮罩层（Element UI 默认 click-on-modal 可关）
+    //   ③ 发送 ESC（Element UI 默认 close-on-press-escape）
+    if (findVisiblePopupTestDialog(doc) && !signal.aborted && isCurrent()) {
+      const closed = await forceClosePopupDialog(doc, remainingDialog, signal, isCurrent);
+      if (closed) {
+        store.addLog('弹题弹窗已通过兜底方式关闭', 'success');
+      }
+    }
   }
 
   return !findVisiblePopupTestDialog(doc);
+};
+
+/**
+ * 强制关闭弹窗的通用兜底：不依赖业务类名，按 Element UI 的标准交互依次尝试。
+ *
+ * 线上排查记录（这个函数为什么写得这么"啰嗦"）：
+ *   弹题提交后主按钮变灰「已提交」、无「继续学习」，弹窗不自动消失，刷课被挡住。
+ *   日志表现为 [弹题关闭] 拟真点击未生效 → 未能自动关闭。
+ *   排查中在主 document 与全部同源 iframe 里**都查不到该弹窗**
+ *   （`NOT FOUND ANYWHERE`），说明它可能位于 closed shadow root 或被
+ *   渲染在非常规位置。因此这里不再假设"弹窗一定在传入的 doc 里"，
+ *   而是把所有可能的位置都扫一遍：
+ *     ① 传入的 doc（以及它的顶层 document）
+ *     ② 通过 attachShadow 钩子捕获到的影子根
+ *   关闭手段按侵入性从低到高：关闭按钮 → 遮罩 → ESC → 最后强制隐藏。
+ *
+ * 返回 true 表示弹窗确认已消失或已被强制隐藏。
+ */
+const forceClosePopupDialog = async (
+  doc: Document,
+  dialog: HTMLElement,
+  signal?: AbortSignal,
+  isCurrent?: () => boolean
+): Promise<boolean> => {
+  const gone = (): boolean => !findVisiblePopupTestDialog(doc);
+  const alive = (): boolean => {
+    if (signal?.aborted) return false;
+    if (isCurrent && !isCurrent()) return false;
+    return !gone();
+  };
+
+  // 收集所有可能的搜索范围：传入 doc、顶层 doc、已捕获的影子根
+  const scopes: any[] = [];
+  const pushScope = (s: any) => {
+    if (s && typeof s.querySelectorAll === 'function' && !scopes.includes(s)) scopes.push(s);
+  };
+  pushScope(doc);
+  try {
+    pushScope((doc as any)?.defaultView?.top?.document);
+  } catch {}
+  try {
+    for (const root of getCapturedShadowRoots()) pushScope(root);
+  } catch {}
+
+  // ① 关闭按钮：在全部范围内逐一尝试常见选择器（含无文本的纯图标）
+  const closeSelectors = [
+    '.el-dialog__headerbtn',
+    '.el-dialog__close',
+    '.el-icon-close',
+    '[aria-label="关闭"]',
+    '[aria-label="Close"]',
+    '[title="关闭"]',
+    '[class*="close"]'
+  ];
+  for (const scope of scopes) {
+    for (const sel of closeSelectors) {
+      if (!alive()) break;
+      let candidates: HTMLElement[] = [];
+      try {
+        candidates = Array.from(scope.querySelectorAll(sel));
+      } catch {
+        continue;
+      }
+      for (const btn of candidates) {
+        if (!alive()) break;
+        // 关闭按钮常常无文本，不能用"文本非空"过滤；只排除禁用与不可见的
+        try {
+          if (isControlDisabled(btn) || isElementOrAncestorHidden(btn, doc)) continue;
+        } catch {
+          continue;
+        }
+        try {
+          await clickWithVerify(btn, {
+            signal,
+            scrollIntoView: false,
+            verify: () => gone(),
+            checkDelayMs: 220
+          });
+        } catch {}
+        try {
+          await sleep(240, signal);
+        } catch {}
+        if (gone()) return true;
+      }
+    }
+  }
+
+  // ② 点遮罩层（Element UI 的 click-on-modal 行为）
+  if (alive()) {
+    for (const scope of scopes) {
+      if (!alive()) break;
+      try {
+        const overlays = Array.from(
+          scope.querySelectorAll('.el-overlay, .v-modal, .el-overlay-dialog, [class*="overlay"], [class*="mask"]')
+        ).filter(
+          (el: any) =>
+            el !== dialog &&
+            !(typeof dialog.contains === 'function' && dialog.contains(el)) &&
+            !(typeof el.contains === 'function' && el.contains(dialog)) &&
+            !isElementOrAncestorHidden(el, doc)
+        ) as any[];
+        for (const overlay of overlays) {
+          if (!alive()) break;
+          try {
+            const r = overlay.getBoundingClientRect?.();
+            if (!r || r.width < 10 || r.height < 10) continue;
+            clickLikeHumanSync(overlay);
+            await sleep(240, signal);
+          } catch {}
+          if (gone()) return true;
+        }
+      } catch {}
+    }
+  }
+
+  // ③ 发送 ESC（Element UI 的 close-on-press-escape 行为）
+  if (alive()) {
+    try {
+      const win: any = (doc as any)?.defaultView ?? null;
+      const EvtCtor: any =
+        win?.KeyboardEvent ?? (typeof KeyboardEvent === 'function' ? KeyboardEvent : null);
+      if (EvtCtor) {
+        const targets: any[] = [doc, (doc as any)?.body, dialog, (win as any)?.document].filter(Boolean);
+        for (const t of targets) {
+          if (!alive()) break;
+          try {
+            t.dispatchEvent(
+              new EvtCtor('keydown', {
+                key: 'Escape',
+                code: 'Escape',
+                keyCode: 27,
+                which: 27,
+                bubbles: true,
+                cancelable: true
+              })
+            );
+          } catch {}
+        }
+        await sleep(300, signal);
+      }
+    } catch {}
+  }
+  if (gone()) return true;
+
+  // ④ 最后的强制手段：把弹窗本体隐藏掉
+  //
+  // 依据：此时题目**已经提交完成**（主按钮显示"已提交"），弹窗只是结果展示层，
+  // 隐藏它不会影响已提交的答案；而它若一直盖在播放器上，整节课就无法继续。
+  // 这是"宁可让用户继续刷课，也不要永久卡死"的取舍，因此日志必须写明是强制手段。
+  if (alive()) {
+    try {
+      dialog.style.display = 'none';
+      recordZhihuishuFlightEvent(
+        '强制隐藏未关闭的弹题弹窗',
+        '关闭按钮/遮罩/ESC 均无效，题目已提交故直接隐藏结果层',
+        doc
+      );
+      await sleep(200, signal);
+    } catch {}
+  }
+
+  return gone();
 };
 
 const dedupeInnermostElements = (nodes: HTMLElement[]): HTMLElement[] => {
@@ -2597,7 +2771,7 @@ export const findOrExpandNextZhihuishuVideoItem = async (
   const startIdx = currentChapterIndex >= 0 ? currentChapterIndex + 1 : 0;
   const maxExpands = options?.maxChapterExpands ?? 20;
   const hasExplicitDelay = options?.expandDelayMs !== undefined;
-  const expandDelayMs = hasExplicitDelay ? options!.expandDelayMs! : Math.round(1800 + Math.random() * 800);
+  const expandDelayMs = hasExplicitDelay ? options!.expandDelayMs! : Math.round(2200 + Math.random() * 800);
   let expandsDone = 0;
 
   for (let i = startIdx; i < headers.length && expandsDone < maxExpands; i++) {
@@ -2633,10 +2807,89 @@ export const findOrExpandNextZhihuishuVideoItem = async (
     await awaitSideEffectSlot('expand', { signal });
     if (!isCurrent() || signal.aborted) return null;
 
+    const realDom = isRealBrowserDom(header);
+    if (realDom) {
+      try {
+        header.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+      } catch {
+        try {
+          header.scrollIntoView?.();
+        } catch {}
+      }
+      try {
+        await sleep(180, signal);
+      } catch {
+        return null;
+      }
+      if (!isCurrent() || signal.aborted) return null;
+    }
+
     expandsDone++;
     recordZhihuishuFlightEvent('点击展开章节', describeClickTarget(header), doc);
     await clickLikeHuman(header, { signal, scrollIntoView: false });
     recordZhihuishuFlightEvent('展开章节点击取证', formatLastClickSample(), doc);
+
+    // 真实浏览器下校验是否确实展开；未展开时优先试 Element Plus 键盘 Enter（零 click 事件），
+    // 若仍折叠再补点一次内部标题容器，绝不回退到裸 el.click()。
+    if (realDom) {
+      try {
+        await sleep(500, signal);
+      } catch {
+        return null;
+      }
+      if (!isCurrent() || signal.aborted) return null;
+
+      if (!isChapterExpanded(header, findZhihuishuAiLessonItems(doc))) {
+        try {
+          header.focus?.();
+          const win: any =
+            (header as any)?.ownerDocument?.defaultView ||
+            (typeof window !== 'undefined' ? window : null);
+          const KbdCtor =
+            win?.KeyboardEvent || (typeof KeyboardEvent === 'function' ? KeyboardEvent : null);
+          if (KbdCtor && typeof header.dispatchEvent === 'function') {
+            header.dispatchEvent(
+              new KbdCtor('keydown', {
+                key: 'Enter',
+                code: 'Enter',
+                keyCode: 13,
+                bubbles: true,
+                cancelable: true
+              })
+            );
+          }
+        } catch {}
+        try {
+          await sleep(400, signal);
+        } catch {
+          return null;
+        }
+        if (!isCurrent() || signal.aborted) return null;
+      }
+
+      if (!isChapterExpanded(header, findZhihuishuAiLessonItems(doc))) {
+        const innerTarget =
+          (typeof header.querySelector === 'function'
+            ? header.querySelector<HTMLElement>(
+                '.el-collapse-item__title, .chapter-first, .chapter-name'
+              )
+            : null) || header;
+        await clickLikeHuman(innerTarget, { signal, scrollIntoView: false });
+        try {
+          await sleep(400, signal);
+        } catch {
+          return null;
+        }
+        if (!isCurrent() || signal.aborted) return null;
+      }
+
+      if (!isChapterExpanded(header, findZhihuishuAiLessonItems(doc))) {
+        store.addLog(
+          `未能自动展开【${headerTitle}】（仍处于折叠态），如该章包含未完成视频请手动点开后继续`,
+          'warning'
+        );
+      }
+    }
 
     const findExpandedCandidate = (): HTMLElement | null => {
       const nextAfterExpand = findNextZhihuishuVideoItem(doc);

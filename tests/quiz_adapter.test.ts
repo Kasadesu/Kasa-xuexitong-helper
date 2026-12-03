@@ -10875,6 +10875,90 @@ C 是温迪（风神巴巴托斯）
         assert.equal(rateResInvalid.ok, true);
         assert.equal(rateResInvalid.rate, 1);
         assert.equal(speedVideo.playbackRate, 1);
+
+        // 11. 章节展开回归：先滚动进视口，首次点击未展开时通过键盘 Enter 自动展开并命中第十三章未完成小节（零裸 click）
+        let scrolledIntoViewCount = 0;
+        let bareHeaderClicks = 0;
+        let chapter13Expanded = false;
+        const fakeRealWin: any = {
+          getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+          MouseEvent: class FakeMouseEvent {
+            type: string;
+            constructor(type: string) { this.type = type; }
+          },
+          PointerEvent: class FakePointerEvent {
+            type: string;
+            constructor(type: string) { this.type = type; }
+          },
+          KeyboardEvent: class FakeKeyboardEvent {
+            type: string;
+            key: string;
+            constructor(type: string, init?: any) {
+              this.type = type;
+              this.key = init?.key || '';
+            }
+          }
+        };
+        const lesson131: any = {
+          tagName: 'DIV',
+          className: 'item-box',
+          innerText: '13.1 多模态模型基础',
+          textContent: '13.1 多模态模型基础',
+          style: { display: '', visibility: '' },
+          parentElement: null,
+          closest: (sel: string) => (sel.includes('.chapter-content') ? {} : null),
+          contains: () => false,
+          getAttribute: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => []
+        };
+        const header13: any = {
+          nodeType: 1,
+          tagName: 'DIV',
+          id: 'el-collapse-head-86',
+          className: 'el-collapse-item__header',
+          innerText: '第十三章: 预训练微调与多模态模型',
+          textContent: '第十三章: 预训练微调与多模态模型',
+          isConnected: true,
+          style: { display: '', visibility: '' },
+          parentElement: null,
+          getAttribute: (k: string) => (k === 'aria-expanded' ? (chapter13Expanded ? 'true' : 'false') : null),
+          getBoundingClientRect: () => ({ left: 8, top: 612, width: 141, height: 34, right: 149, bottom: 646 }),
+          scrollIntoView: () => { scrolledIntoViewCount++; },
+          focus: () => {},
+          closest: () => null,
+          contains: () => false,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          dispatchEvent: (ev: any) => {
+            if (ev?.type === 'keydown' && ev?.key === 'Enter') {
+              chapter13Expanded = true;
+            }
+            return true;
+          },
+          click: () => { bareHeaderClicks++; }
+        };
+        const expandDoc: any = {
+          nodeType: 9,
+          defaultView: fakeRealWin,
+          querySelectorAll: (sel: string) => {
+            if (sel.includes('.el-collapse-item__header')) return [header13];
+            if (sel.includes('.item-box')) return chapter13Expanded ? [lesson131] : [];
+            return [];
+          },
+          querySelector: () => null
+        };
+        header13.ownerDocument = expandDoc;
+
+        const found13 = await findOrExpandNextZhihuishuVideoItem(
+          expandDoc,
+          new AbortController().signal,
+          () => true,
+          { expandDelayMs: 50 }
+        );
+        assert.equal(found13, lesson131, '首次合成点击未展开时，应通过键盘 Enter 展开第十三章并命中 13.1');
+        assert.equal(scrolledIntoViewCount, 1, '展开前必须先将章节头滚入可视区');
+        assert.equal(bareHeaderClicks, 0, '展开重试绝不得调用裸 el.click()');
       } finally {
         (globalThis as any).unsafeWindow = prevUnsafeWindow;
         resetQualityState();
