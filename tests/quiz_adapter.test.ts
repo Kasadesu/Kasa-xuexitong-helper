@@ -10730,9 +10730,9 @@ C 是温迪（风神巴巴托斯）
         assert.deepEqual(receivedTechArg, { IWillNotUseThisInPlugins: true });
         assert.equal(hlsTechOpt.currentLevel, 1);
 
-        // 9. 智慧树直链 MP4 清晰度控件 (.definiLines .switchLine)：480P / 720P 自动点选最低档，已激活时不重复点击
-        let bqClicks = 0;
-        let gqClicks = 0;
+        // 9. 智慧树直链 MP4 清晰度控件 (.definiLines .switchLine)：纯 JS 直接调用 jQuery 回调，严禁调用 el.click()
+        let bqDomClicks = 0;
+        let bqJqHandlerCalls = 0;
         let bqActive = false;
         const bqEl: any = {
           className: 'line1bq switchLine',
@@ -10741,8 +10741,7 @@ C 是温迪（风神巴巴托斯）
           classList: { contains: (c: string) => c === 'active' && bqActive },
           closest: () => null,
           click: () => {
-            bqClicks++;
-            bqActive = true;
+            bqDomClicks++;
           }
         };
         const gqEl: any = {
@@ -10752,9 +10751,27 @@ C 是温迪（风神巴巴托斯）
           classList: { contains: (c: string) => c === 'active' && !bqActive },
           closest: () => null,
           click: () => {
-            gqClicks++;
+            bqDomClicks++;
           }
         };
+        const mockJQuery: any = {
+          _data: (node: any, key: string) => {
+            if (node === bqEl && key === 'events') {
+              return {
+                click: [
+                  {
+                    handler: function () {
+                      bqJqHandlerCalls++;
+                      bqActive = true;
+                    }
+                  }
+                ]
+              };
+            }
+            return null;
+          }
+        };
+        (globalThis as any).unsafeWindow = { jQuery: mockJQuery };
         const definiVideo: any = {
           currentSrc: 'https://wsvideo.zhihuishu.com/course_720.mp4',
           ownerDocument: {
@@ -10767,15 +10784,29 @@ C 是温迪（风神巴巴托斯）
         assert.equal(resDefini1.height, 480);
         assert.equal(resDefini1.levelCount, 2);
         assert.equal(resDefini1.alreadyLowest, false);
-        assert.equal(bqClicks, 1, '应点击最低档 480P (.line1bq)');
-        assert.equal(gqClicks, 0);
+        assert.equal(bqJqHandlerCalls, 1, '应通过 jQuery._data 直接调用最低档 480P 回调');
+        assert.equal(bqDomClicks, 0, '严禁调用 DOM el.click() 触发风控');
 
-        // 切完后 src 变为 _480.mp4 且 480P 已 active：应识别为已是最低画质且不再重复点击
+        // 切完后 src 变为 _480.mp4 且 480P 已 active：应识别为已是最低画质且不再重复调用
         definiVideo.currentSrc = 'https://wsvideo.zhihuishu.com/course_480.mp4';
         const resDefini2 = switchToLowestQuality(definiVideo, { forceInTest: true });
         assert.equal(resDefini2.ok, true);
         assert.equal(resDefini2.alreadyLowest, true);
-        assert.equal(bqClicks, 1, '已是最低档时绝不可重复点击');
+        assert.equal(bqJqHandlerCalls, 1, '已是最低档时绝不可重复调用');
+        assert.equal(bqDomClicks, 0);
+
+        // 无 jQuery 处理器时必须安全跳过，绝不回退到 el.click()
+        (globalThis as any).unsafeWindow = undefined;
+        bqActive = false;
+        const noJqVideo: any = {
+          currentSrc: 'https://wsvideo.zhihuishu.com/course_720_nojq.mp4',
+          ownerDocument: {
+            querySelectorAll: (sel: string) => (sel.includes('definiLines') ? [gqEl, bqEl] : [])
+          }
+        };
+        const resNoJq = switchToLowestQuality(noJqVideo, { forceInTest: true, silentFailureLog: true });
+        assert.equal(resNoJq.ok, false);
+        assert.equal(bqDomClicks, 0, '无 jQuery 时绝不得回退到 DOM click()');
       } finally {
         (globalThis as any).unsafeWindow = prevUnsafeWindow;
         resetQualityState();

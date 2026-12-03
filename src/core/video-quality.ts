@@ -426,7 +426,69 @@ const rankDefiniCandidate = (el: any): { score: number; height: number | null; l
   return { score: 900, height: null, label: rawText || '最低档' };
 };
 
-/** 智慧树直链 MP4 播放器清晰度控件（.definiLines .switchLine，如 line1bq=480P / line1gq=720P） */
+const getPageJQueryCandidates = (el: any): any[] => {
+  const list: any[] = [];
+  const push = (jq: any) => {
+    const raw = unwrapObj(jq);
+    if (raw && (typeof raw._data === 'function' || typeof raw.data === 'function') && !list.includes(raw)) {
+      list.push(raw);
+    }
+  };
+  try {
+    // @ts-ignore Tampermonkey sandbox host window
+    if (typeof unsafeWindow !== 'undefined' && unsafeWindow) {
+      // @ts-ignore
+      push(unsafeWindow.jQuery);
+      // @ts-ignore
+      push(unsafeWindow.$);
+      // @ts-ignore
+      const rawUW = unwrapObj(unsafeWindow);
+      push(rawUW?.jQuery);
+      push(rawUW?.$);
+    }
+  } catch {}
+  try {
+    const win = el?.ownerDocument?.defaultView;
+    if (win) {
+      push(win.jQuery);
+      push(win.$);
+      const rawWin = unwrapObj(win);
+      push(rawWin?.jQuery);
+      push(rawWin?.$);
+    }
+  } catch {}
+  try {
+    const g: any = globalThis as any;
+    push(g?.jQuery);
+    push(g?.$);
+  } catch {}
+  return list;
+};
+
+/** 通过页面 jQuery 内部事件表直接调用绑定函数（零 DOM click、零事件冒泡） */
+const invokeJQueryClickHandlerDirectly = (targetEl: any, videoEl: any): boolean => {
+  const rawTarget = unwrapObj(targetEl);
+  const jqList = getPageJQueryCandidates(videoEl);
+  for (const jq of jqList) {
+    for (const node of rawTarget !== targetEl ? [rawTarget, targetEl] : [targetEl]) {
+      try {
+        const events =
+          (typeof jq._data === 'function' ? jq._data(node, 'events') : null) ||
+          (typeof jq.data === 'function' ? jq.data(node, 'events') : null);
+        const clicks = Array.isArray(events?.click) ? events.click : [];
+        for (const item of clicks) {
+          if (typeof item?.handler === 'function') {
+            item.handler.call(node);
+            return true;
+          }
+        }
+      } catch {}
+    }
+  }
+  return false;
+};
+
+/** 智慧树直链 MP4 播放器清晰度控件（.definiLines .switchLine，纯 JS 零点击调用 jQuery 回调） */
 const trySwitchViaDefiniLines = (videoEl: HTMLMediaElement): QualitySwitchResult | null => {
   try {
     const rawEl: any = videoEl as any;
@@ -474,8 +536,10 @@ const trySwitchViaDefiniLines = (videoEl: HTMLMediaElement): QualitySwitchResult
       };
     }
 
-    if (typeof bestEl.click !== 'function') return null;
-    bestEl.click();
+    // 严禁调用 bestEl.click()（会触发全局 click 风控检测并在 3 秒后踢回首页）
+    if (!invokeJQueryClickHandlerDirectly(bestEl, videoEl)) {
+      return null;
+    }
     return {
       ok: true,
       height: bestRank.height,
@@ -591,7 +655,7 @@ export const scheduleLowestQualitySwitch = (
       silentFailureLog: !isFinal
     });
     if (res.ok || res.reason === '本节已处理过') {
-      if (res.ok) {
+      if (res.ok && !res.alreadyLowest) {
         try {
           options.onSwitched?.(res);
         } catch {}

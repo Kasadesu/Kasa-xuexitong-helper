@@ -4301,6 +4301,51 @@ input:checked + .toggle-slider:before {
 			label: rawText || "最低档"
 		};
 	};
+	var getPageJQueryCandidates = (el) => {
+		const list = [];
+		const push = (jq) => {
+			const raw = unwrapObj(jq);
+			if (raw && (typeof raw._data === "function" || typeof raw.data === "function") && !list.includes(raw)) list.push(raw);
+		};
+		try {
+			if (typeof unsafeWindow !== "undefined" && unsafeWindow) {
+				push(unsafeWindow.jQuery);
+				push(unsafeWindow.$);
+				const rawUW = unwrapObj(unsafeWindow);
+				push(rawUW?.jQuery);
+				push(rawUW?.$);
+			}
+		} catch {}
+		try {
+			const win = el?.ownerDocument?.defaultView;
+			if (win) {
+				push(win.jQuery);
+				push(win.$);
+				const rawWin = unwrapObj(win);
+				push(rawWin?.jQuery);
+				push(rawWin?.$);
+			}
+		} catch {}
+		try {
+			const g = globalThis;
+			push(g?.jQuery);
+			push(g?.$);
+		} catch {}
+		return list;
+	};
+	var invokeJQueryClickHandlerDirectly = (targetEl, videoEl) => {
+		const rawTarget = unwrapObj(targetEl);
+		const jqList = getPageJQueryCandidates(videoEl);
+		for (const jq of jqList) for (const node of rawTarget !== targetEl ? [rawTarget, targetEl] : [targetEl]) try {
+			const events = (typeof jq._data === "function" ? jq._data(node, "events") : null) || (typeof jq.data === "function" ? jq.data(node, "events") : null);
+			const clicks = Array.isArray(events?.click) ? events.click : [];
+			for (const item of clicks) if (typeof item?.handler === "function") {
+				item.handler.call(node);
+				return true;
+			}
+		} catch {}
+		return false;
+	};
 	var trySwitchViaDefiniLines = (videoEl) => {
 		try {
 			const rawEl = videoEl;
@@ -4334,8 +4379,7 @@ input:checked + .toggle-slider:before {
 				label: bestRank.label,
 				alreadyLowest: true
 			};
-			if (typeof bestEl.click !== "function") return null;
-			bestEl.click();
+			if (!invokeJQueryClickHandlerDirectly(bestEl, videoEl)) return null;
 			return {
 				ok: true,
 				height: bestRank.height,
@@ -4415,7 +4459,7 @@ input:checked + .toggle-slider:before {
 				silentFailureLog: !isFinal
 			});
 			if (res.ok || res.reason === "本节已处理过") {
-				if (res.ok) try {
+				if (res.ok && !res.alreadyLowest) try {
 					options.onSwitched?.(res);
 				} catch {}
 				cleanup();
