@@ -40,6 +40,8 @@ const DEFAULT_CONFIG: AppConfig = {
   },
   captchaAutoSolve: false,
   captchaWaitGiveUpMs: 10 * 60 * 1000,
+  allowHiddenTabSwitch: false,
+  zhihuishuPlaybackRate: 1.0,
   panelMinimized: false,
   panelPosition: {
     x: typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth - 340 : 1000,
