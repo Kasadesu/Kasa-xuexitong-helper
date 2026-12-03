@@ -17,7 +17,7 @@ import {
 import { awaitSideEffectSlot, resetPacingState } from '../core/pacing';
 import { getAllNestedIframes } from '../core/iframe';
 import { findCaptchaFrameInDocument, getCapturedShadowRoots } from '../core/shadow-capture';
-import { scheduleLowestQualitySwitch } from '../core/video-quality';
+import { scheduleLowestQualitySwitch, applyZhihuishuPlaybackRate } from '../core/video-quality';
 import { IframeContext, Question } from '../types';
 import { queryAiAnswer } from './ai-solver/client';
 import {
@@ -3041,7 +3041,7 @@ export const playZhihuishuVideoTask = async (
           !isCurrentVideoFinished()
         ) {
           try {
-            videoElement.playbackRate = getZhihuishuPlaybackRate();
+            applyZhihuishuPlaybackRate(videoElement, getZhihuishuPlaybackRate());
             videoElement.muted = true;
             await videoElement.play();
             isWaitingForCaptcha = false;
@@ -3820,7 +3820,7 @@ export const playZhihuishuVideoTask = async (
         dismissZhihuishuTipDialog(doc);
 
         try {
-          videoElement.playbackRate = getZhihuishuPlaybackRate();
+          applyZhihuishuPlaybackRate(videoElement, getZhihuishuPlaybackRate());
           videoElement.muted = true;
           await videoElement.play();
           if (!settled) {
@@ -3881,7 +3881,7 @@ export const playZhihuishuVideoTask = async (
             startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
             lessonStartedAt = Date.now();
             try {
-              videoElement.playbackRate = getZhihuishuPlaybackRate();
+              applyZhihuishuPlaybackRate(videoElement, getZhihuishuPlaybackRate());
               videoElement.addEventListener('timeupdate', onTimeUpdate);
               videoElement.addEventListener('pause', onPause);
               videoElement.addEventListener('ended', onEnded);
@@ -3958,7 +3958,7 @@ export const playZhihuishuVideoTask = async (
                 !isCurrentVideoFinished()
               ) {
                 try {
-                  videoElement.playbackRate = getZhihuishuPlaybackRate();
+                  applyZhihuishuPlaybackRate(videoElement, getZhihuishuPlaybackRate());
                   videoElement.muted = true;
                   await videoElement.play();
                   if (!settled) {
@@ -4019,7 +4019,7 @@ export const playZhihuishuVideoTask = async (
             triggerLowestQuality(videoElement);
             try {
               // Enforce configured playback rate (official 1.0/1.25/1.5 options only) and muted autoplay
-              videoElement.playbackRate = getZhihuishuPlaybackRate();
+              applyZhihuishuPlaybackRate(videoElement, getZhihuishuPlaybackRate());
               videoElement.muted = true;
 
               videoElement.addEventListener('timeupdate', onTimeUpdate);

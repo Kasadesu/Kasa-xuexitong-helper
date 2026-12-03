@@ -739,3 +739,81 @@ export const describeQualityCapability = (
 export const resetQualityState = (): void => {
   lastFailureLogged = '';
 };
+
+export interface PlaybackRateApplyResult {
+  ok: boolean;
+  rate: number;
+  method: 'already' | 'speedTabJq' | 'native' | 'none';
+}
+
+/**
+ * 切换智慧树播放器倍速（1.0 / 1.25 / 1.5）：
+ *   - 优先通过页面 jQuery._data(tabEl, 'events').click 直接调用 `.speedTab[rate]` 的官方回调，
+ *     同步更新 UI 激活态、options.rate 与 obj.callback.playbackRate，且零 DOM click、不冒泡不触发风控；
+ *   - 若页面无 `.speedTab` 或无 jQuery（如非 AblePlayer 课程或单测 mock），回退到原生 `videoEl.playbackRate = rate`。
+ */
+export const applyZhihuishuPlaybackRate = (
+  videoEl: HTMLMediaElement | null | undefined,
+  targetRate: number,
+  options: { forceInTest?: boolean } = {}
+): PlaybackRateApplyResult => {
+  const safeRate = [1, 1.25, 1.5].includes(Number(targetRate)) ? Number(targetRate) : 1;
+  if (!videoEl) {
+    return { ok: false, rate: safeRate, method: 'none' };
+  }
+
+  const canQueryDom = options.forceInTest || isRealBrowserDom(videoEl);
+  if (canQueryDom) {
+    try {
+      const rawEl: any = videoEl as any;
+      const scopeRoot: any =
+        rawEl?.closest?.('.video-js, .videoArea, #vjs_container, .video-box') ||
+        rawEl?.ownerDocument ||
+        (typeof document !== 'undefined' ? document : null);
+
+      const sel = '.speedList .speedTab[rate], .speedBox .speedTab[rate], .speedTab[rate]';
+      let tabs: any[] =
+        scopeRoot && typeof scopeRoot.querySelectorAll === 'function'
+          ? Array.from(scopeRoot.querySelectorAll(sel))
+          : [];
+      if (
+        tabs.length === 0 &&
+        rawEl?.ownerDocument &&
+        scopeRoot !== rawEl.ownerDocument &&
+        typeof rawEl.ownerDocument.querySelectorAll === 'function'
+      ) {
+        tabs = Array.from(rawEl.ownerDocument.querySelectorAll(sel));
+      }
+
+      const matchedTab = tabs.find((tab) => {
+        if (!tab) return false;
+        if (typeof tab.closest === 'function' && tab.closest('kasa-helper-panel, .kasa-card')) {
+          return false;
+        }
+        const attrVal = Number(tab.getAttribute?.('rate'));
+        return Number.isFinite(attrVal) && Math.abs(attrVal - safeRate) < 0.01;
+      });
+
+      if (matchedTab) {
+        const curRate = Number(videoEl.playbackRate);
+        if (
+          isDefiniItemActive(matchedTab) &&
+          Number.isFinite(curRate) &&
+          Math.abs(curRate - safeRate) < 0.01
+        ) {
+          return { ok: true, rate: safeRate, method: 'already' };
+        }
+        if (invokeJQueryClickHandlerDirectly(matchedTab, videoEl)) {
+          return { ok: true, rate: safeRate, method: 'speedTabJq' };
+        }
+      }
+    } catch {}
+  }
+
+  try {
+    videoEl.playbackRate = safeRate;
+    return { ok: true, rate: safeRate, method: 'native' };
+  } catch {
+    return { ok: false, rate: safeRate, method: 'none' };
+  }
+};

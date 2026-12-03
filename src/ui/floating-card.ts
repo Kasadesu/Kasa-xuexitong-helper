@@ -2,6 +2,7 @@ import { store, AI_PROVIDER_PRESETS } from '../store';
 import { PANEL_STYLES } from './style';
 import { AppConfig, EnabledQuestionTypes } from '../types';
 import { fetchRemoteModels, getModelSupportedReasoningEfforts } from '../adapters/ai-solver/client';
+import { applyZhihuishuPlaybackRate } from '../core/video-quality';
 
 export class FloatingCard extends HTMLElement {
   private shadow: ShadowRoot;
@@ -677,7 +678,7 @@ export class FloatingCard extends HTMLElement {
           '#vjs_container_html5_api, video.vjs-tech, .videoArea video, video'
         );
         if (activeVid) {
-          activeVid.playbackRate = safeRate;
+          applyZhihuishuPlaybackRate(activeVid, safeRate);
         }
       } catch {}
       store.addLog(

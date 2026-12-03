@@ -124,6 +124,7 @@ import {
   pickLowestLevel,
   switchToLowestQuality,
   scheduleLowestQualitySwitch,
+  applyZhihuishuPlaybackRate,
   resetQualityState
 } from '../src/core/video-quality';
 import { PANEL_STYLES } from '../src/ui/style';
@@ -10807,6 +10808,73 @@ C 是温迪（风神巴巴托斯）
         const resNoJq = switchToLowestQuality(noJqVideo, { forceInTest: true, silentFailureLog: true });
         assert.equal(resNoJq.ok, false);
         assert.equal(bqDomClicks, 0, '无 jQuery 时绝不得回退到 DOM click()');
+
+        // 10. 智慧树倍速零点击切换 (.speedTab[rate])：纯 JS 调 jQuery 回调，严禁调用 DOM el.click()
+        let speedDomClicks = 0;
+        let speedJqCalls = 0;
+        let speedTab15Active = false;
+        let playerAppliedRate = 1.0;
+        const speedTab10: any = {
+          className: 'speedTab active speedTab05',
+          getAttribute: (k: string) => (k === 'rate' ? '1.0' : null),
+          classList: { contains: (c: string) => c === 'active' && !speedTab15Active },
+          closest: () => null,
+          click: () => { speedDomClicks++; }
+        };
+        const speedTab15: any = {
+          className: 'speedTab speedTab15',
+          getAttribute: (k: string) => (k === 'rate' ? '1.5' : null),
+          classList: { contains: (c: string) => c === 'active' && speedTab15Active },
+          closest: () => null,
+          click: () => { speedDomClicks++; }
+        };
+        const speedVideo: any = {
+          playbackRate: 1.0,
+          ownerDocument: {
+            querySelectorAll: (sel: string) => (sel.includes('speedTab') ? [speedTab10, speedTab15] : [])
+          }
+        };
+        (globalThis as any).unsafeWindow = {
+          jQuery: {
+            _data: (node: any, key: string) => {
+              if (node === speedTab15 && key === 'events') {
+                return {
+                  click: [
+                    {
+                      handler: function () {
+                        speedJqCalls++;
+                        speedTab15Active = true;
+                        playerAppliedRate = 1.5;
+                        speedVideo.playbackRate = 1.5;
+                      }
+                    }
+                  ]
+                };
+              }
+              return null;
+            }
+          }
+        };
+        const rateRes1 = applyZhihuishuPlaybackRate(speedVideo, 1.5, { forceInTest: true });
+        assert.equal(rateRes1.ok, true);
+        assert.equal(rateRes1.method, 'speedTabJq', '应通过 jQuery 内部回调切换 1.5x 倍速');
+        assert.equal(playerAppliedRate, 1.5);
+        assert.equal(speedVideo.playbackRate, 1.5);
+        assert.equal(speedJqCalls, 1);
+        assert.equal(speedDomClicks, 0, '切倍速严禁调用 DOM el.click()');
+
+        // 已处于 1.5x 且 .speedTab15 已激活时直接跳过，不重复调用回调
+        const rateRes2 = applyZhihuishuPlaybackRate(speedVideo, 1.5, { forceInTest: true });
+        assert.equal(rateRes2.ok, true);
+        assert.equal(rateRes2.method, 'already');
+        assert.equal(speedJqCalls, 1);
+
+        // 非法倍速回退到 1.0x 原生设置（不报错）
+        (globalThis as any).unsafeWindow = undefined;
+        const rateResInvalid = applyZhihuishuPlaybackRate(speedVideo, 16, { forceInTest: true });
+        assert.equal(rateResInvalid.ok, true);
+        assert.equal(rateResInvalid.rate, 1);
+        assert.equal(speedVideo.playbackRate, 1);
       } finally {
         (globalThis as any).unsafeWindow = prevUnsafeWindow;
         resetQualityState();
