@@ -17,6 +17,7 @@ import {
 import { awaitSideEffectSlot, resetPacingState } from '../core/pacing';
 import { getAllNestedIframes } from '../core/iframe';
 import { findCaptchaFrameInDocument, getCapturedShadowRoots } from '../core/shadow-capture';
+import { scheduleLowestQualitySwitch } from '../core/video-quality';
 import { IframeContext, Question } from '../types';
 import { queryAiAnswer } from './ai-solver/client';
 import {
@@ -1301,6 +1302,10 @@ const findCaptchaDialogInDoc = (doc: Document): HTMLElement | null => {
     try {
       const r = (el as any).getBoundingClientRect?.();
       const hasArea = Boolean(r && r.width >= 32 && r.height >= 32);
+      // <iframe> 元素天然没有子 DOM 也没有 innerText，有可视面积即视为有效承载容器
+      if ((el.tagName || '').toUpperCase() === 'IFRAME') {
+        return !hasArea;
+      }
       const childCount = el.children?.length ?? 0;
       const txt = getNormalizedText(el);
       if (hasArea && (childCount > 0 || txt.length > 0)) return false;
@@ -1696,22 +1701,26 @@ export const solveZhihuishuPopupTest = async (
   doc: Document,
   signal: AbortSignal,
   isCurrent: () => boolean,
-  timing?: { reactionDelayMs?: number; closeDelayMs?: number; verifyCloseDelayMs?: number }
+  timing?: {
+    reactionDelayMs?: number;
+    closeDelayMs?: number;
+    verifyCloseDelayMs?: number;
+    directAnswer?: boolean;
+  }
 ): Promise<boolean> => {
   const initialDialog = findVisiblePopupTestDialog(doc);
   if (!initialDialog) return false;
 
-  // 随堂弹题不计入成绩，任意作答即可通过，因此默认直接作答：
-  // 跳过 AI 求解与拟人延时，每题选第一项并提交。
-  //
-  // 例外：单元测试需要用 mock 验证"按答案选指定选项""异步防反选"等契约，
-  // 因此非真实浏览器环境下保持完整求解流程。
-  const fastMode = isRealBrowserDom();
+  // 随堂弹题不计入成绩，任意作答即可通过，因此真实浏览器默认直接作答（不调 AI、选第一项提交），
+  // 但仍保留拟人阅读与提交停顿，避免 0ms 秒答触发反自动化风控。
+  // 单元测试默认保持完整求解流程，也可通过 timing.directAnswer=true 显式测试直接作答路径。
+  const directAnswer = timing?.directAnswer ?? isRealBrowserDom();
 
-  const reactionDelay = fastMode ? 0 : (timing?.reactionDelayMs ?? (1500 + Math.random() * 2500));
+  const reactionDelay =
+    timing?.reactionDelayMs ?? (directAnswer ? 1200 + Math.random() * 1300 : 1500 + Math.random() * 2500);
   store.addLog(
-    fastMode
-      ? '检测到智慧树随堂弹题，快速模式下直接作答...'
+    directAnswer
+      ? '检测到智慧树随堂弹题，将在短暂停顿后直接作答...'
       : '检测到智慧树随堂弹题，正在模拟阅读题目...',
     'info'
   );
@@ -1732,7 +1741,7 @@ export const solveZhihuishuPopupTest = async (
     (tab) => !isElementOrAncestorHidden(tab, doc)
   );
   const totalTabs = tabItems.length > 0 ? Math.min(tabItems.length, 10) : 1;
-  const clickIntervalMs = fastMode ? 10 : timing ? 20 : 250;
+  const clickIntervalMs = timing ? 20 : directAnswer ? 180 : 250;
 
   for (let qIdx = 0; qIdx < totalTabs; qIdx++) {
     if (!isCurrent() || signal.aborted) return false;
@@ -1785,7 +1794,7 @@ export const solveZhihuishuPopupTest = async (
 
       // 随堂弹题不影响成绩，因此默认直接选第一项并提交，不调用 AI。
       // 仅在配置了 AI Key 且非"直接作答"环境时才走求解流程（保留给作业/考试复用）。
-      const shouldSolve = !fastMode && store.config.aiApiKey.trim();
+      const shouldSolve = !directAnswer && Boolean(store.config.aiApiKey.trim());
 
       let answers: string[] = [];
       if (shouldSolve) {
@@ -1797,7 +1806,7 @@ export const solveZhihuishuPopupTest = async (
         if (!isCurrent() || signal.aborted) return false;
       }
 
-      if ((!answers || answers.length === 0) && !fastMode) {
+      if ((!answers || answers.length === 0) && !directAnswer) {
         answers = matchFallbackAnswer(
           cleanTitle || rawTitle,
           parsedOptions.map((o) => o.rawText),
@@ -1898,7 +1907,8 @@ export const solveZhihuishuPopupTest = async (
     }
   }
 
-  const closeDelay = fastMode ? 0 : (timing?.closeDelayMs ?? (800 + Math.random() * 700));
+  const closeDelay =
+    timing?.closeDelayMs ?? (directAnswer ? 600 + Math.random() * 600 : 800 + Math.random() * 700);
   if (closeDelay > 0) {
     try {
       await sleep(closeDelay, signal);
@@ -1910,7 +1920,7 @@ export const solveZhihuishuPopupTest = async (
 
   const dialogToClose = findVisiblePopupTestDialog(doc) || activeDialog;
   const primaryBtn = findPopupCloseButton(dialogToClose, doc, { postSubmit: false });
-  const verifyCloseDelay = fastMode ? 60 : (timing?.verifyCloseDelayMs ?? 350);
+  const verifyCloseDelay = timing?.verifyCloseDelayMs ?? (directAnswer ? 300 : 350);
   if (primaryBtn) {
     recordZhihuishuFlightEvent('点击随堂弹题主按钮', describeClickTarget(primaryBtn), doc);
     const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || '').replace(/\s+/g, '');
@@ -2705,6 +2715,7 @@ export const playZhihuishuVideoTask = async (
     let isHandlingFinish = false;
     let isRecoveringPause = false;
     let isWaitingForCaptcha = false;
+    let isExitingCaptchaWait = false;
     let captchaTitleTimer: ReturnType<typeof setInterval> | null = null;
     let savedDocTitle: string | null = null;
     /** 进入等待安全验证的时间戳（0 表示未进入） */
@@ -2721,9 +2732,9 @@ export const playZhihuishuVideoTask = async (
     let maskMutationAt = 0;
     let startedActiveEl: HTMLElement | null = null;
     let startedIconFingerprint = '';
-    /** 本节开始信任目录标记的时间基准，用于避免视频卡在 0 时永久压制完成判定 */
+    /** 本节开始信任目录标记的时间基准，用于避免切集瞬间旧高亮残留误判，又不拖慢已看 95% 补播的提前切集 */
     let lessonStartedAt = Date.now();
-    const ACTIVE_TRUST_GRACE_MS = 90_000;
+    const ACTIVE_TRUST_GRACE_MS = 15_000;
     let videoElement: HTMLVideoElement | null = null;
     let checkInterval: ReturnType<typeof setInterval>;
 
@@ -2979,80 +2990,102 @@ export const playZhihuishuVideoTask = async (
           `请手动完成验证后点击【开始刷课】继续。`,
         'error'
       );
+      // 必须结束当前播放任务以释放调度器运行锁，避免用户手动完成验证后调度器跳过重拉起
+      finish(true);
       return true;
     };
 
     const exitCaptchaWait = async () => {
-      if (!isWaitingForCaptcha) return;
-      isWaitingForCaptcha = false;
-      captchaGoneStrikes = 0;
-      captchaWaitStartedAt = 0;
-      restoreCaptchaTitle();
-      recordZhihuishuFlightEvent('安全验证弹窗已关闭', getLessonTitle(), doc);
-      store.addLog(
-        `安全验证弹窗已确认关闭，正在自动恢复 ${getZhihuishuPlaybackRate()}x 播放...`,
-        'success'
-      );
+      if (!isWaitingForCaptcha || isExitingCaptchaWait) return;
+      isExitingCaptchaWait = true;
+      try {
+        restoreCaptchaTitle();
+        if (captchaResumeFailures === 0) {
+          recordZhihuishuFlightEvent('安全验证弹窗已关闭', getLessonTitle(), doc);
+          store.addLog(
+            `安全验证弹窗已确认关闭，正在自动恢复 ${getZhihuishuPlaybackRate()}x 播放...`,
+            'success'
+          );
+        }
 
-      // 必须把 currentTime 从"等待安全验证"改回真实播放时间。
-      // 事故背景：原来只把 status 置为 playing，currentTime 仍是旧值，
-      // 面板上看起来永远停在"等待安全验证 / 00:00"，用户以为脚本没恢复
-      // （线上反馈"被迫暂停→开始"的一部分观感就来自这里）。
-      // 注：这里不用 formatTime()，它在本函数之后才定义——避免任何声明顺序依赖。
-      const fmt = (secs: number): string => {
-        if (!secs || isNaN(secs)) return '00:00';
-        const m = Math.floor(secs / 60).toString().padStart(2, '0');
-        const s = Math.floor(secs % 60).toString().padStart(2, '0');
-        return `${m}:${s}`;
-      };
-      const resumeClock = () => {
-        try {
-          const cur = videoElement?.currentTime || 0;
-          const dur = videoElement?.duration || 0;
-          store.updateProgress({
-            title: getLessonTitle(),
-            currentTime: fmt(cur),
-            duration: fmt(dur)
-          });
-        } catch {}
-      };
+        // 必须把 currentTime 从"等待安全验证"改回真实播放时间。
+        // 事故背景：原来只把 status 置为 playing，currentTime 仍是旧值，
+        // 面板上看起来永远停在"等待安全验证 / 00:00"，用户以为脚本没恢复
+        // （线上反馈"被迫暂停→开始"的一部分观感就来自这里）。
+        // 注：这里不用 formatTime()，它在本函数之后才定义——避免任何声明顺序依赖。
+        const fmt = (secs: number): string => {
+          if (!secs || isNaN(secs)) return '00:00';
+          const m = Math.floor(secs / 60).toString().padStart(2, '0');
+          const s = Math.floor(secs % 60).toString().padStart(2, '0');
+          return `${m}:${s}`;
+        };
+        const resumeClock = () => {
+          try {
+            const cur = videoElement?.currentTime || 0;
+            const dur = videoElement?.duration || 0;
+            store.updateProgress({
+              title: getLessonTitle(),
+              currentTime: fmt(cur),
+              duration: fmt(dur)
+            });
+          } catch {}
+        };
 
-      if (
-        !settled &&
-        !isHandlingFinish &&
-        context.isCurrent() &&
-        !context.signal.aborted &&
-        videoElement &&
-        videoElement.paused &&
-        !isCurrentVideoFinished()
-      ) {
-        try {
-          videoElement.playbackRate = getZhihuishuPlaybackRate();
-          videoElement.muted = true;
-          await videoElement.play();
+        if (
+          !settled &&
+          !isHandlingFinish &&
+          context.isCurrent() &&
+          !context.signal.aborted &&
+          videoElement &&
+          videoElement.paused &&
+          !isCurrentVideoFinished()
+        ) {
+          try {
+            videoElement.playbackRate = getZhihuishuPlaybackRate();
+            videoElement.muted = true;
+            await videoElement.play();
+            isWaitingForCaptcha = false;
+            captchaGoneStrikes = 0;
+            captchaWaitStartedAt = 0;
+            captchaResumeFailures = 0;
+            if (!settled) {
+              store.updateProgress({ status: 'playing' });
+              resumeClock();
+            }
+          } catch (err) {
+            captchaResumeFailures += 1;
+            if (captchaResumeFailures >= 3) {
+              isWaitingForCaptcha = false;
+              captchaGoneStrikes = 0;
+              captchaWaitStartedAt = 0;
+              store.setCourseRunning(false);
+              store.updateProgress({ status: 'paused', currentTime: '恢复播放失败' });
+              recordZhihuishuFlightEvent('验证后恢复播放连续失败', String(err), doc);
+              store.addLog(
+                `安全验证通过后连续 ${captchaResumeFailures} 次恢复播放失败，已停止自动恢复以免反复 play() 触发风控。` +
+                  `请手动点击播放器继续播放: ${String(err)}`,
+                'error'
+              );
+              finish(true);
+            } else {
+              // 保留等待态以便下一次轮询真正执行重试；清零 captchaWaitStartedAt 避免重试期误判超时
+              captchaWaitStartedAt = 0;
+              captchaGoneStrikes = 1;
+              store.addLog(`安全验证通过后恢复播放失败，将在下次轮询重试: ${String(err)}`, 'warning');
+            }
+          }
+        } else {
+          isWaitingForCaptcha = false;
+          captchaGoneStrikes = 0;
+          captchaWaitStartedAt = 0;
           captchaResumeFailures = 0;
           if (!settled) {
-            store.updateProgress({ status: 'playing' });
+            // 视频并未被暂停（或已播完）时也要把进度条复原，否则状态栏一直停在"等待安全验证"
             resumeClock();
           }
-        } catch (err) {
-          captchaResumeFailures += 1;
-          if (captchaResumeFailures >= 3) {
-            store.setCourseRunning(false);
-            store.updateProgress({ status: 'paused', currentTime: '恢复播放失败' });
-            recordZhihuishuFlightEvent('验证后恢复播放连续失败', String(err), doc);
-            store.addLog(
-              `安全验证通过后连续 ${captchaResumeFailures} 次恢复播放失败，已停止自动恢复以免反复 play() 触发风控。` +
-                `请手动点击播放器继续播放: ${String(err)}`,
-              'error'
-            );
-          } else {
-            store.addLog(`安全验证通过后恢复播放失败，将在下次轮询重试: ${String(err)}`, 'warning');
-          }
         }
-      } else if (!settled) {
-        // 视频并未被暂停（或已播完）时也要把进度条复原，否则状态栏一直停在"等待安全验证"
-        resumeClock();
+      } finally {
+        isExitingCaptchaWait = false;
       }
     };
 
@@ -3207,6 +3240,23 @@ export const playZhihuishuVideoTask = async (
     };
 
     const hostWin: any = (doc as any)?.defaultView || (typeof window !== 'undefined' ? window : null);
+    let cancelQualitySwitch: (() => void) | null = null;
+    const triggerLowestQuality = (vid: HTMLVideoElement | null) => {
+      if (!vid) return;
+      try {
+        cancelQualitySwitch?.();
+        cancelQualitySwitch = scheduleLowestQualitySwitch(vid, {
+          signal: context.signal,
+          onSwitched: (q) => {
+            recordZhihuishuFlightEvent(
+              '已切换最低画质',
+              `engine=${q.engine ?? '?'} label=${q.label ?? q.height ?? '?'} 档数=${q.levelCount}`,
+              doc
+            );
+          }
+        });
+      } catch {}
+    };
     let unloadRecorded = false;
     const onPageUnload = () => {
       if (unloadRecorded) return;
@@ -3228,13 +3278,22 @@ export const playZhihuishuVideoTask = async (
      */
     let maskObserver: any = null;
     const MASK_NODE_RE =
-      /mask|overlay|dialog|modal|popup|verify|captcha|yidun|geetest|nc_|slide|shade|cover|loading/i;
+      /mask|overlay|dialog|modal|popup|verify|captcha|yidun|geetest|nc_|slide/i;
+    const CAPTCHA_NODE_HINT_RE = /verify|captcha|yidun|geetest|nc_/i;
     const looksLikeMaskNode = (node: any): boolean => {
       if (!node || node.nodeType !== 1) return false;
       const el = node as HTMLElement;
       if (typeof el.closest === 'function' && el.closest('kasa-helper-panel, .kasa-card')) return false;
       const cls = getElementClassString(el);
       const id = String((el as any).id || '');
+      if (
+        typeof el.closest === 'function' &&
+        el.closest('.video-js, .vjs-control-bar, .vjs-loading-spinner') &&
+        !CAPTCHA_NODE_HINT_RE.test(cls) &&
+        !CAPTCHA_NODE_HINT_RE.test(id)
+      ) {
+        return false;
+      }
       return MASK_NODE_RE.test(cls) || MASK_NODE_RE.test(id);
     };
     try {
@@ -3272,6 +3331,10 @@ export const playZhihuishuVideoTask = async (
 
     const cleanup = () => {
       clearInterval(checkInterval);
+      try {
+        cancelQualitySwitch?.();
+      } catch {}
+      cancelQualitySwitch = null;
       restoreCaptchaTitle();
       detachVideoListeners(videoElement);
       context.signal.removeEventListener('abort', onAbort);
@@ -3655,8 +3718,9 @@ export const playZhihuishuVideoTask = async (
     const hasRecentMaskMutation = (): boolean =>
       maskMutationAt > 0 && Date.now() - maskMutationAt <= 3000;
 
-    /** 返回 true 表示"暂停其实是验证/遮罩导致的"，不应自动恢复 */
+    /** 返回 true 表示"暂停其实是验证/遮罩导致的"，不应自动恢复；若任务已中止则返回 false */
     const recheckBeforeResume = async (): Promise<boolean> => {
+      if (settled || !context.isCurrent() || context.signal.aborted) return false;
       if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
 
       // 观察到遮罩类变更 → 给平台 8 秒把弹窗渲染出来，期间只观察
@@ -3664,14 +3728,15 @@ export const playZhihuishuVideoTask = async (
         store.addLog('检测到页面刚出现遮挡层，暂停自动恢复，先观察 8 秒等待验证弹窗渲染', 'warning');
         const observeUntil = Date.now() + MASK_OBSERVE_WINDOW_MS;
         while (Date.now() < observeUntil) {
-          if (settled || !context.isCurrent() || context.signal.aborted) return true;
+          if (settled || !context.isCurrent() || context.signal.aborted) return false;
           if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
           try {
             await sleep(RECHECK_STEP_MS, context.signal);
           } catch {
-            return true;
+            return false;
           }
         }
+        if (settled || !context.isCurrent() || context.signal.aborted) return false;
         return findVisibleZhihuishuCaptchaDialog(doc) !== null;
       }
 
@@ -3680,16 +3745,17 @@ export const playZhihuishuVideoTask = async (
       // 因此步长取 0——轮数保持一致以覆盖防护逻辑，但不会额外拖慢既有用例的时序契约。
       const stepMs = isRealBrowserDom(doc) ? RECHECK_STEP_MS : 0;
       for (let i = 0; i < RECHECK_ROUNDS; i++) {
-        if (settled || !context.isCurrent() || context.signal.aborted) return true;
+        if (settled || !context.isCurrent() || context.signal.aborted) return false;
         if (findVisibleZhihuishuCaptchaDialog(doc)) return true;
         if (i < RECHECK_ROUNDS - 1) {
           try {
             await sleep(stepMs, context.signal);
           } catch {
-            return true;
+            return false;
           }
         }
       }
+      if (settled || !context.isCurrent() || context.signal.aborted) return false;
       return findVisibleZhihuishuCaptchaDialog(doc) !== null;
     };
 
@@ -3725,12 +3791,16 @@ export const playZhihuishuVideoTask = async (
           return finish(true);
         }
 
-        if (settled || !context.isCurrent()) {
+        if (settled || !context.isCurrent() || context.signal.aborted) {
           return finish(true);
         }
 
         // 复检：play() 之前的最后一道闸门，防止"验证弹窗尚未渲染"时抢播
-        if (await recheckBeforeResume()) {
+        const captchaDetected = await recheckBeforeResume();
+        if (settled || !context.isCurrent() || context.signal.aborted) {
+          return finish(true);
+        }
+        if (captchaDetected) {
           enterCaptchaWait();
           return;
         }
@@ -3811,10 +3881,12 @@ export const playZhihuishuVideoTask = async (
             startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
             lessonStartedAt = Date.now();
             try {
+              videoElement.playbackRate = getZhihuishuPlaybackRate();
               videoElement.addEventListener('timeupdate', onTimeUpdate);
               videoElement.addEventListener('pause', onPause);
               videoElement.addEventListener('ended', onEnded);
             } catch {}
+            triggerLowestQuality(videoElement);
             store.addLog('[切集重绑] 检测到播放器节点已更换，已重新绑定监听', 'info');
           }
         }
@@ -3942,6 +4014,9 @@ export const playZhihuishuVideoTask = async (
             startedActiveEl = findCurrentZhihuishuPlayElement(doc);
             startedIconFingerprint = getLessonIconFingerprint(startedActiveEl);
             lessonStartedAt = Date.now();
+
+            // 每节开始播放时调度切到最低画质（含 m3u8 就绪后异步补检）：降低带宽占用，减少卡顿暂停
+            triggerLowestQuality(videoElement);
             try {
               // Enforce configured playback rate (official 1.0/1.25/1.5 options only) and muted autoplay
               videoElement.playbackRate = getZhihuishuPlaybackRate();

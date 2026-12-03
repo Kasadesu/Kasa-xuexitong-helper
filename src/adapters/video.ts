@@ -1,6 +1,7 @@
 import { store } from '../store';
 import { isFinishedTask } from '../core/iframe';
 import { sleep, getHumanJitterDelay } from '../core/lifecycle';
+import { scheduleLowestQualitySwitch } from '../core/video-quality';
 import { IframeContext } from '../types';
 
 /**
@@ -19,6 +20,7 @@ export const playMediaTask = async (
     let isStarted = false;
     let mediaElement: HTMLMediaElement | null = null;
     let checkInterval: number;
+    let cancelQualitySwitch: (() => void) | null = null;
 
     const formatTime = (secs: number) => {
       if (!secs || isNaN(secs)) return '00:00';
@@ -43,6 +45,10 @@ export const playMediaTask = async (
 
     const cleanup = () => {
       clearInterval(checkInterval);
+      try {
+        cancelQualitySwitch?.();
+      } catch {}
+      cancelQualitySwitch = null;
       if (mediaElement) {
         mediaElement.removeEventListener('timeupdate', onTimeUpdate);
         mediaElement.removeEventListener('pause', onPause);
@@ -137,6 +143,16 @@ export const playMediaTask = async (
             // Respect 1.0x native rate to defeat backend timestamp verification
             mediaElement.playbackRate = 1.0;
             mediaElement.muted = true; // Avoid browser autoplay policy blocks
+
+            // 每节开始播放时调度切到最低画质（含 m3u8 异步补检），降低带宽与卡顿概率
+            try {
+              if (mediaType === 'video') {
+                cancelQualitySwitch?.();
+                cancelQualitySwitch = scheduleLowestQualitySwitch(mediaElement, {
+                  signal: context.signal
+                });
+              }
+            } catch {}
 
             store.addLog('启动 1.0x 原速静音播放，已就绪', 'info');
             await mediaElement.play();

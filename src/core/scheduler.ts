@@ -192,6 +192,8 @@ export class ChapterScheduler {
         // 用户点击「开始刷课」——这是唯一能给刷课授权的入口
         this.isCoursePausedByUser = false;
         this.userStartedCourse = true;
+        clearZhihuishuCompletionSuppression();
+        clearZhihuishuAutoStop();
         store.addLog('已开始刷课，正在检测课程任务...', 'info');
         void Promise.resolve().then(() => this.triggerScan());
       }
@@ -401,12 +403,6 @@ export class ChapterScheduler {
           if (store.isCourseRunning) {
             store.setCourseRunning(false);
           }
-          return;
-        }
-        // 只有用户仍在"刷课授权"状态时才自动恢复；
-        // 他已主动暂停的话，不能因为验证弹窗消失就把课开起来。
-        if (!this.userStartedCourse) {
-          clearZhihuishuAutoStop();
           return;
         }
         clearZhihuishuAutoStop();

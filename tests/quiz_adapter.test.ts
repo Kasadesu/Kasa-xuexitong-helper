@@ -113,11 +113,19 @@ import {
   getZhihuishuLessonKey,
   notifyUserCaptchaRequired,
   isZhihuishuCaptchaWaitTimedOut,
+  clearZhihuishuAutoStop,
   markCaptchaTimeoutForTest,
   clearCaptchaTimeoutForTest,
   getZhihuishuPlaybackRate
 } from '../src/adapters/zhihuishu-video';
 import { ChapterScheduler } from '../src/core/scheduler';
+import { clickLikeHuman, clickWithVerify, getLastClickMode } from '../src/core/human-input';
+import {
+  pickLowestLevel,
+  switchToLowestQuality,
+  scheduleLowestQualitySwitch,
+  resetQualityState
+} from '../src/core/video-quality';
 import { PANEL_STYLES } from '../src/ui/style';
 import { parseAiResponse } from '../src/adapters/ai-solver/parser';
 import { buildAiPrompt } from '../src/adapters/ai-solver/prompt';
@@ -2600,7 +2608,7 @@ C 是温迪（风神巴巴托斯）
       return new FloatingCardClass();
     };
 
-    it('23.11 FloatingCard DOM 契约与无障碍属性：role=alert、aria-live=assertive、版本 v1.4.2、兄弟容器架构', async () => {
+    it('23.11 FloatingCard DOM 契约与无障碍属性：role=alert、aria-live=assertive、版本 v1.5.0、兄弟容器架构', async () => {
       const card = await getFloatingCard();
       const tabContentHtml = (card as any).getTabContentHtml();
 
@@ -2622,7 +2630,7 @@ C 是温迪（风神巴巴托斯）
       );
 
       const cardRenderHtml = (card as any).render.toString();
-      assert.ok(cardRenderHtml.includes('v1.4.2'), '面板必须标注 v1.4.2 版本');
+      assert.ok(cardRenderHtml.includes('v1.5.0'), '面板必须标注 v1.5.0 版本');
       assert.ok(!cardRenderHtml.includes('💯'), '面板 HTML 不得包含 💯 emoji');
     });
 
@@ -5901,7 +5909,7 @@ C 是温迪（风神巴巴托斯）
       }
     });
 
-    it('25.5 ChapterScheduler 智慧树视频防重入/考试自动识别续跑与 v1.4.2 产物静态元数据校验', async () => {
+    it('25.5 ChapterScheduler 智慧树视频防重入/考试自动识别续跑与 v1.5.0 产物静态元数据校验', async () => {
       const prevWin = (globalThis as any).window;
       const prevDoc = (globalThis as any).document;
       const prevSession = (globalThis as any).sessionStorage;
@@ -6009,17 +6017,17 @@ C 是温迪（风神巴巴托斯）
         await new Promise((r) => setTimeout(r, 100));
         assert.equal(resumed, 1, '智慧树考试页存在 ExamAutoResumeState 时必须自动续跑');
 
-        // 3. v1.4.2 产物与工程配置文件静态元数据校验
+        // 3. v1.5.0 产物与工程配置文件静态元数据校验
         const rootDir = path.resolve(process.cwd());
         const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
-        assert.equal(pkgJson.version, '1.4.2', 'package.json 版本必须为 1.4.2');
+        assert.equal(pkgJson.version, '1.5.0', 'package.json 版本必须为 1.5.0');
 
         const viteCfg = fs.readFileSync(path.join(rootDir, 'vite.config.ts'), 'utf8');
-        assert.ok(viteCfg.includes("version: '1.4.2'") || viteCfg.includes('version: "1.4.2"'), 'vite.config.ts 必须声明 1.4.2');
+        assert.ok(viteCfg.includes("version: '1.5.0'") || viteCfg.includes('version: "1.5.0"'), 'vite.config.ts 必须声明 1.5.0');
         assert.ok(viteCfg.includes('*://*.zhihuishu.com/*'), 'vite.config.ts 必须包含 *://*.zhihuishu.com/*');
 
         const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'chrome-extension', 'manifest.json'), 'utf8'));
-        assert.equal(manifest.version, '1.4.2', 'manifest.json 版本必须为 1.4.2');
+        assert.equal(manifest.version, '1.5.0', 'manifest.json 版本必须为 1.5.0');
         assert.ok(
           Array.isArray(manifest.host_permissions) && manifest.host_permissions.includes('*://*.zhihuishu.com/*'),
           'manifest.json host_permissions 必须包含 *://*.zhihuishu.com/*'
@@ -6033,7 +6041,7 @@ C 是温迪（风神巴巴托斯）
         const distUserJsPath = path.join(rootDir, 'dist', 'Kasa-xuexitong-helper.user.js');
         assert.equal(fs.existsSync(distUserJsPath), true, 'dist/Kasa-xuexitong-helper.user.js 产物必须存在');
         const distUserJs = fs.readFileSync(distUserJsPath, 'utf8');
-        assert.match(distUserJs, /@version\s+1\.4\.2/, '构建产物 UserScript 头必须包含 @version 1.4.2');
+        assert.match(distUserJs, /@version\s+1\.5\.0/, '构建产物 UserScript 头必须包含 @version 1.5.0');
         assert.match(distUserJs, /@match\s+\*:\/\/\*\.zhihuishu\.com\/\*/, '构建产物 UserScript 头必须包含 @match *://*.zhihuishu.com/*');
       } finally {
         clearExamAutoResumeState();
@@ -10048,7 +10056,408 @@ C 是温迪（风神巴巴托斯）
       }
     });
 
-    it('25.18 安全验证健壮性：文案扩面、隐藏壳子判定、pause 快速复检不抢播、解除确认、超时停课与兜底', async () => {
+    it('25.18 PR #1 & PR #3 回归：拟真点击沙箱 view 修复、clickWithVerify 防反选、章/节编号层级过滤与弹题无 AI 直接作答', async () => {
+      const prevKey = store.config.aiApiKey;
+      const prevXhr = (globalThis as any).GM_xmlhttpRequest;
+      const prevDoc = (globalThis as any).document;
+
+      try {
+        // 1. clickLikeHuman 沙箱 MouseEvent view 校验修复：必须传元素真实 ownerDocument.defaultView
+        const dispatchedEvents: string[] = [];
+        const realWin: any = {
+          MouseEvent: class FakeMouseEvent {
+            type: string;
+            init: any;
+            constructor(type: string, init: any) {
+              if (init?.view && init.view !== realWin) {
+                throw new TypeError("Failed to construct 'MouseEvent': member view is not of type Window.");
+              }
+              this.type = type;
+              this.init = init;
+            }
+          },
+          PointerEvent: class FakePointerEvent {
+            type: string;
+            init: any;
+            constructor(type: string, init: any) {
+              if (init?.view && init.view !== realWin) {
+                throw new TypeError("Failed to construct 'PointerEvent': member view is not of type Window.");
+              }
+              this.type = type;
+              this.init = init;
+            }
+          }
+        };
+        const fakeRealDoc: any = {
+          defaultView: realWin,
+          createElement: () => ({}),
+          nodeType: 9
+        };
+        (globalThis as any).document = fakeRealDoc;
+
+        let nativeClickCount = 0;
+        const realDomBtn: any = {
+          nodeType: 1,
+          tagName: 'BUTTON',
+          isConnected: true,
+          ownerDocument: fakeRealDoc,
+          getBoundingClientRect: () => ({ left: 100, top: 80, width: 120, height: 36, right: 220, bottom: 116 }),
+          dispatchEvent: (ev: any) => {
+            dispatchedEvents.push(ev.type);
+            return true;
+          },
+          click: () => {
+            nativeClickCount++;
+          }
+        };
+
+        const humanOk = await clickLikeHuman(realDomBtn, {
+          signal: new AbortController().signal,
+          scrollIntoView: false
+        });
+        assert.equal(humanOk, true, '沙箱环境下必须走完拟真事件链而不静默降级');
+        assert.equal(getLastClickMode(), 'human');
+        assert.ok(dispatchedEvents.includes('pointerdown') && dispatchedEvents.includes('click'));
+        assert.equal(nativeClickCount, 0, '拟真链路成功时不应触发原生兜底');
+
+        // 2. clickWithVerify(maxNativeAttempts=1)：合成事件未生效时仅触发 1 次原生 click 兜底（防止单选/多选反选）
+        let radioSelected = false;
+        let radioNativeClicks = 0;
+        const vueRadio: any = {
+          nodeType: 1,
+          tagName: 'LABEL',
+          isConnected: true,
+          ownerDocument: fakeRealDoc,
+          getBoundingClientRect: () => ({ left: 50, top: 50, width: 200, height: 30, right: 250, bottom: 80 }),
+          dispatchEvent: () => true, // 模拟 Vue 组件忽略合成事件
+          click: () => {
+            radioNativeClicks++;
+            radioSelected = !radioSelected;
+          }
+        };
+        const verifyMode = await clickWithVerify(vueRadio, {
+          signal: new AbortController().signal,
+          scrollIntoView: false,
+          verify: () => radioSelected,
+          checkDelayMs: 10,
+          maxNativeAttempts: 1
+        });
+        assert.equal(verifyMode, 'human-then-native');
+        assert.equal(radioNativeClicks, 1, 'maxNativeAttempts=1 必须仅兜底 1 次');
+        assert.equal(radioSelected, true, '单选框必须保持选中不被二次反选');
+
+        // 3. dropChapterLevelItems：同目录下同时出现 1.1（章）与 1.1.1 / 1.1.2（子小节）时，剔除 1.1
+        const makeItem = (text: string): any => ({
+          tagName: 'DIV',
+          className: 'item-box',
+          style: { display: '', visibility: '' },
+          innerText: text,
+          textContent: text,
+          closest: (sel: string) => (sel.includes('.chapter-content') ? {} : null),
+          contains: () => false,
+          getAttribute: () => null,
+          querySelectorAll: () => []
+        });
+        const chap11 = makeItem('1.1 第一节总览');
+        const sub111 = makeItem('1.1.1 核心概念');
+        const sub112 = makeItem('1.1.2 应用案例');
+        const hierarchyDoc: any = {
+          defaultView: { getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) },
+          querySelectorAll: (sel: string) => (sel.includes('.item-box') ? [chap11, sub111, sub112] : [])
+        };
+        const lessons = findZhihuishuAiLessonItems(hierarchyDoc);
+        assert.deepEqual(lessons, [sub111, sub112], '必须按编号深度剔除 1.1 章级标题，仅保留 1.1.1 与 1.1.2');
+
+        // 4. solveZhihuishuPopupTest directAnswer=true：配置了 AI Key 也不调用 AI，直接选第 1 项并关闭弹窗
+        (globalThis as any).document = prevDoc;
+        store.config.aiApiKey = 'sk-should-not-be-called';
+        let aiCalls = 0;
+        (globalThis as any).GM_xmlhttpRequest = () => {
+          aiCalls++;
+        };
+
+        let dialogVisible = true;
+        let optAClicked = 0;
+        let optBClicked = 0;
+        let submitClicked = 0;
+        const optA: any = {
+          tagName: 'LI',
+          className: 'topic-item',
+          style: {},
+          innerText: 'A. 第一个选项',
+          textContent: 'A. 第一个选项',
+          classList: { contains: (c: string) => optAClicked > 0 && c === 'active' },
+          getAttribute: () => null,
+          closest: () => null,
+          contains: () => false,
+          querySelector: () => null,
+          click: () => {
+            optAClicked++;
+          }
+        };
+        const optB: any = {
+          tagName: 'LI',
+          className: 'topic-item',
+          style: {},
+          innerText: 'B. 第二个选项',
+          textContent: 'B. 第二个选项',
+          classList: { contains: () => false },
+          getAttribute: () => null,
+          closest: () => null,
+          contains: () => false,
+          querySelector: () => null,
+          click: () => {
+            optBClicked++;
+          }
+        };
+        const submitBtn: any = {
+          tagName: 'BUTTON',
+          className: 'btn',
+          style: {},
+          innerText: '提交作答',
+          textContent: '提交作答',
+          classList: { contains: () => false },
+          getAttribute: () => null,
+          hasAttribute: () => false,
+          closest: () => null,
+          contains: () => false,
+          click: () => {
+            submitClicked++;
+            dialogVisible = false;
+          }
+        };
+        const popupDialog: any = {
+          tagName: 'DIV',
+          className: 'dialog-test',
+          style: { get display() { return dialogVisible ? 'block' : 'none'; } },
+          innerText: '随堂练习 1. [单选题] 测试题干 A. 第一个选项 B. 第二个选项 提交作答',
+          textContent: '随堂练习 1. [单选题] 测试题干 A. 第一个选项 B. 第二个选项 提交作答',
+          closest: () => null,
+          contains: (n: any) => n === optA || n === optB || n === submitBtn,
+          querySelector: (sel: string) => (sel.includes('topic-title') ? { innerText: '1. [单选题] 测试题干' } : null),
+          querySelectorAll: (sel: string) => {
+            if (sel.includes('.topic-item')) return [optA, optB];
+            if (sel.includes('button')) return [submitBtn];
+            return [];
+          }
+        };
+        const popupDoc: any = {
+          defaultView: {
+            getComputedStyle: (el: any) => ({
+              display: el === popupDialog ? (dialogVisible ? 'block' : 'none') : 'block',
+              visibility: 'visible'
+            })
+          },
+          querySelectorAll: (sel: string) => (sel.includes('.dialog-test') ? [popupDialog] : [])
+        };
+
+        const solved = await solveZhihuishuPopupTest(
+          popupDoc,
+          new AbortController().signal,
+          () => true,
+          { reactionDelayMs: 10, closeDelayMs: 10, verifyCloseDelayMs: 10, directAnswer: true }
+        );
+        assert.equal(solved, true, '随堂弹题直接作答必须成功关闭弹窗');
+        assert.equal(aiCalls, 0, 'directAnswer=true 时绝不可调用 AI 接口');
+        assert.equal(optAClicked, 1, '直接作答必须选中第 1 项');
+        assert.equal(optBClicked, 0);
+        assert.equal(submitClicked, 1);
+      } finally {
+        (globalThis as any).document = prevDoc;
+        (globalThis as any).GM_xmlhttpRequest = prevXhr;
+        store.config.aiApiKey = prevKey;
+      }
+    });
+
+    it('25.19 视频自动切换最低画质：覆盖 unsafeWindow 沙箱、多播放器内核（hls/qualityLevels/vhs/resolutionSwitcher）、SPA 换源重触发与异步补检清理', async () => {
+      const prevUnsafeWindow = (globalThis as any).unsafeWindow;
+      resetQualityState();
+
+      try {
+        // 0. pickLowestLevel 基础排序（优先 height，缺失时退化 bitrate/bandwidth）
+        assert.deepEqual(
+          pickLowestLevel([
+            { height: 1080, bitrate: 3000000 },
+            { height: 720, bitrate: 1500000 },
+            { height: 360, bitrate: 500000 }
+          ]),
+          { index: 2, height: 360 }
+        );
+        assert.deepEqual(
+          pickLowestLevel([{ bandwidth: 2000000 }, { bandwidth: 400000 }, { bandwidth: 900000 }]),
+          { index: 1, height: null }
+        );
+
+        // 1. hls.js 内核 + 油猴沙箱 unsafeWindow.videojs
+        const hlsMock: any = {
+          autoLevelEnabled: true,
+          currentLevel: 0,
+          levels: [
+            { height: 1080, bitrate: 2500000 },
+            { height: 720, bitrate: 1200000 },
+            { height: 360, bitrate: 450000 }
+          ]
+        };
+        const hlsPlayer: any = {
+          tech: () => ({ hls: hlsMock })
+        };
+        (globalThis as any).unsafeWindow = {
+          videojs: {
+            getPlayer: (idOrEl: any) => (idOrEl === 'vjs_container' ? hlsPlayer : null)
+          }
+        };
+        const hlsVideo: any = {
+          id: 'vjs_container',
+          currentSrc: 'https://cdn.example.com/lesson-1.m3u8',
+          src: 'https://cdn.example.com/lesson-1.m3u8'
+        };
+        const resHls = switchToLowestQuality(hlsVideo, { forceInTest: true });
+        assert.equal(resHls.ok, true, '应通过 unsafeWindow.videojs 命中 hls.js 并切换到 360P');
+        assert.equal(resHls.engine, 'hls');
+        assert.equal(resHls.height, 360);
+        assert.equal(resHls.levelCount, 3);
+        assert.equal(hlsMock.autoLevelEnabled, false);
+        assert.equal(hlsMock.currentLevel, 2);
+
+        // 2. SPA 复用同一个 <video> 节点：同 src 幂等跳过，换 src 后自动重新切换
+        const dupRes = switchToLowestQuality(hlsVideo, { forceInTest: true });
+        assert.equal(dupRes.ok, false);
+        assert.equal(dupRes.reason, '本节已处理过');
+
+        hlsMock.currentLevel = 0;
+        hlsMock.autoLevelEnabled = true;
+        hlsVideo.currentSrc = 'https://cdn.example.com/lesson-2.m3u8';
+        hlsVideo.src = 'https://cdn.example.com/lesson-2.m3u8';
+        const resNextLesson = switchToLowestQuality(hlsVideo, { forceInTest: true });
+        assert.equal(resNextLesson.ok, true, 'SPA 复用 <video> 更换 src 后必须重新触发切最低画质');
+        assert.equal(hlsMock.currentLevel, 2);
+
+        // 3. video.js qualityLevels() 内核
+        (globalThis as any).unsafeWindow = undefined;
+        const qlItems = [
+          { height: 1080, enabled: true },
+          { height: 480, enabled: true },
+          { height: 720, enabled: true }
+        ];
+        const qlVideo: any = {
+          currentSrc: 'https://cdn.example.com/ql-1.m3u8',
+          player: {
+            qualityLevels: () => qlItems
+          }
+        };
+        const resQl = switchToLowestQuality(qlVideo, { forceInTest: true });
+        assert.equal(resQl.ok, true);
+        assert.equal(resQl.engine, 'qualityLevels');
+        assert.equal(resQl.height, 480);
+        assert.deepEqual(
+          qlItems.map((x) => x.enabled),
+          [false, true, false],
+          'qualityLevels 必须仅启用最低档并关闭更高清晰度'
+        );
+
+        // 4. video.js VHS representations() 内核
+        const repStates: boolean[] = [true, true, true];
+        const reps = [
+          { height: 720, enabled: (v: boolean) => { repStates[0] = v; } },
+          { height: 270, enabled: (v: boolean) => { repStates[1] = v; } },
+          { height: 1080, enabled: (v: boolean) => { repStates[2] = v; } }
+        ];
+        const vhsVideo: any = {
+          currentSrc: 'https://cdn.example.com/vhs-1.m3u8',
+          player: {
+            tech: () => ({ vhs: { representations: () => reps } })
+          }
+        };
+        const resVhs = switchToLowestQuality(vhsVideo, { forceInTest: true });
+        assert.equal(resVhs.ok, true);
+        assert.equal(resVhs.engine, 'vhsRepresentations');
+        assert.equal(resVhs.height, 270);
+        assert.deepEqual(repStates, [false, true, false], 'VHS representations 必须仅启用最低码率');
+
+        // 5. video.js currentResolution() 分辨率切换插件（超清/高清/标清）
+        let selectedLabel = '超清';
+        const rsVideo: any = {
+          currentSrc: 'https://cdn.example.com/cx-1.mp4',
+          player: {
+            groupedSrc: { label: { 超清: [{}], 高清: [{}], 标清: [{}] } },
+            currentResolution: (label?: string) => {
+              if (label) selectedLabel = label;
+              return { label: selectedLabel };
+            }
+          }
+        };
+        const resRs = switchToLowestQuality(rsVideo, { forceInTest: true });
+        assert.equal(resRs.ok, true);
+        assert.equal(resRs.engine, 'resolutionSwitcher');
+        assert.equal(selectedLabel, '标清', 'resolutionSwitcher 应自动选择最低的标清档');
+
+        // 6. scheduleLowestQualitySwitch 异步补检：初始 levels 为空，loadedmetadata 触发后自动切低并回调 onSwitched
+        const asyncHls: any = {
+          autoLevelEnabled: true,
+          currentLevel: -1,
+          levels: []
+        };
+        const eventHandlers = new Map<string, Set<Function>>();
+        const asyncVideo: any = {
+          currentSrc: 'https://cdn.example.com/async-1.m3u8',
+          player: { tech: () => ({ hls: asyncHls }) },
+          addEventListener: (ev: string, fn: Function) => {
+            if (!eventHandlers.has(ev)) eventHandlers.set(ev, new Set());
+            eventHandlers.get(ev)!.add(fn);
+          },
+          removeEventListener: (ev: string, fn: Function) => {
+            eventHandlers.get(ev)?.delete(fn);
+          }
+        };
+
+        let switchedCallbackRes: any = null;
+        const ac = new AbortController();
+        const cancelSchedule = scheduleLowestQualitySwitch(asyncVideo, {
+          signal: ac.signal,
+          retryDelaysMs: [40, 120],
+          forceInTest: true,
+          onSwitched: (r) => {
+            switchedCallbackRes = r;
+          }
+        });
+        assert.equal(switchedCallbackRes, null, 'levels 尚未解析完时不应误判成功');
+        assert.ok((eventHandlers.get('loadedmetadata')?.size ?? 0) > 0, '应注册 loadedmetadata 补检监听');
+
+        // 模拟 m3u8 清单解析完成并派发 loadedmetadata
+        asyncHls.levels = [{ height: 720 }, { height: 360 }];
+        for (const fn of Array.from(eventHandlers.get('loadedmetadata') || [])) {
+          fn();
+        }
+        assert.ok(switchedCallbackRes?.ok, 'loadedmetadata 就绪后必须立刻补检成功并触发 onSwitched');
+        assert.equal(switchedCallbackRes?.height, 360);
+        assert.equal(asyncHls.currentLevel, 1);
+        assert.equal(eventHandlers.get('loadedmetadata')?.size ?? 0, 0, '切换成功后必须自动清理事件监听');
+        cancelSchedule();
+
+        // 7. 无播放器对象时 Abort 清理与容错不抛错
+        const bareVideo: any = {
+          currentSrc: 'https://cdn.example.com/bare.mp4',
+          addEventListener: () => {},
+          removeEventListener: () => {}
+        };
+        const ac2 = new AbortController();
+        const cancelBare = scheduleLowestQualitySwitch(bareVideo, {
+          signal: ac2.signal,
+          retryDelaysMs: [30],
+          forceInTest: true
+        });
+        ac2.abort();
+        cancelBare();
+        const bareRes = switchToLowestQuality(bareVideo, { forceInTest: true, silentFailureLog: true });
+        assert.equal(bareRes.ok, false);
+        assert.equal(bareRes.reason, '未取得播放器实例');
+      } finally {
+        (globalThis as any).unsafeWindow = prevUnsafeWindow;
+        resetQualityState();
+      }
+    });
+
+    it('25.20 安全验证健壮性：文案扩面、隐藏壳子判定、pause 快速复检不抢播、解除确认、超时停课与兜底', async () => {
       const prevNotify = (globalThis as any).GM_notification;
       const prevDelayBase = store.config.randomDelayBase;
       const prevDelayJitter = store.config.randomDelayJitter;
@@ -12216,6 +12625,259 @@ C 是温迪（风神巴巴托斯）
         store.config.captchaWaitGiveUpMs = prevWaitGiveUp;
         (globalThis as any).GM_notification = prevNotify;
         store.acknowledgeAllErrors();
+        clearZhihuishuCompletionSuppression();
+      }
+    });
+
+    it('25.21 安全验证状态机专项修复回归：超时释放任务锁、Abort 防误报与定时器零泄漏、恢复播放重试与3次熔断、可见 iframe 直接命中与播放器 loading 排除', async () => {
+      const prevDelayBase = store.config.randomDelayBase;
+      const prevDelayJitter = store.config.randomDelayJitter;
+      const prevCaptchaAutoSolve = store.config.captchaAutoSolve;
+      const prevWaitGiveUp = store.config.captchaWaitGiveUpMs;
+      const prevNotify = (globalThis as any).GM_notification;
+
+      try {
+        store.config.randomDelayBase = 0.05;
+        store.config.randomDelayJitter = 0;
+        store.config.captchaAutoSolve = false;
+        clearZhihuishuAutoStop();
+        clearZhihuishuCompletionSuppression();
+
+        // 1. Bug 4A: 可见 <iframe>（无子 DOM、无文本）不得被 isContentlessShell 误杀；零高度 iframe 仍应过滤
+        const visibleCaptchaIframe: any = {
+          tagName: 'IFRAME',
+          src: 'https://cstaticdun.126.net/2.x/captcha.html',
+          className: '',
+          innerText: '',
+          textContent: '',
+          children: [],
+          parentElement: null,
+          getBoundingClientRect: () => ({ left: 100, top: 100, width: 380, height: 280 }),
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          closest: () => null,
+          contains: () => false
+        };
+        const zeroHeightIframe: any = {
+          ...visibleCaptchaIframe,
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 380, height: 0 })
+        };
+        const iframeDoc: any = {
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: () => null,
+          querySelectorAll: (sel: string) => {
+            const s = String(sel);
+            if (s === 'iframe') return [];
+            if (s.includes('cstaticdun') || s.includes('yidun')) {
+              return [zeroHeightIframe, visibleCaptchaIframe];
+            }
+            return [];
+          }
+        };
+        assert.equal(
+          findVisibleZhihuishuCaptchaDialog(iframeDoc),
+          visibleCaptchaIframe,
+          '有可视面积的 <iframe> 必须直接作为 tier1 命中，不得因 children=0/文本空被当成空壳'
+        );
+
+        // 2. Bug 1: checkCaptchaWaitTimeout 超时后必须自行 finish(true) 结束 Promise，释放调度器运行锁
+        store.config.captchaWaitGiveUpMs = 500;
+        store.setCourseRunning(true);
+        const timeoutPopup: any = {
+          tagName: 'DIV',
+          className: 'yidun_popup',
+          innerText: '请完成安全验证 请点击正向的大写A',
+          textContent: '请完成安全验证 请点击正向的大写A',
+          children: [],
+          parentElement: null,
+          getBoundingClientRect: () => ({ left: 200, top: 150, width: 400, height: 300 }),
+          querySelectorAll: () => [],
+          querySelector: () => null,
+          closest: () => null,
+          contains: () => false
+        };
+        const timeoutVideo: any = {
+          duration: 300,
+          currentTime: 30,
+          ended: false,
+          paused: false,
+          muted: true,
+          playbackRate: 1,
+          isConnected: true,
+          play: async () => { timeoutVideo.paused = false; },
+          pause: () => { timeoutVideo.paused = true; },
+          addEventListener: () => {},
+          removeEventListener: () => {}
+        };
+        const timeoutDoc: any = {
+          title: '智慧树课程页',
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=901' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: (sel: string) => (String(sel).includes('video') ? timeoutVideo : null),
+          querySelectorAll: (sel: string) => {
+            const s = String(sel);
+            if (s === 'iframe') return [];
+            if (s.includes('yidun') || /dialog|modal|popup|verify/i.test(s)) return [timeoutPopup];
+            return [];
+          }
+        };
+        const timeoutCtrl = new AbortController();
+        let timeoutTaskResolved = false;
+        const timeoutTask = playZhihuishuVideoTask(
+          timeoutDoc,
+          { signal: timeoutCtrl.signal, isCurrent: () => !timeoutCtrl.signal.aborted },
+          { pollIntervalMs: 40 }
+        ).then(() => {
+          timeoutTaskResolved = true;
+        });
+
+        await new Promise((r) => setTimeout(r, 950));
+        assert.equal(timeoutTaskResolved, true, '等待安全验证超时后必须主动结束播放任务以释放调度器锁');
+        assert.equal(isZhihuishuCaptchaWaitTimedOut(), true);
+        assert.equal(store.isCourseRunning, false);
+        assert.equal(store.progress.currentTime, '安全验证超时');
+        timeoutCtrl.abort();
+        await timeoutTask;
+        clearZhihuishuAutoStop();
+
+        // 3. Bug 2: onPause 等待复检期间被 Abort 时，绝不得误触发 enterCaptchaWait 或弹出假安全验证通知
+        store.config.captchaWaitGiveUpMs = 10 * 60 * 1000;
+        let fakeNotifyCalls = 0;
+        (globalThis as any).GM_notification = () => {
+          fakeNotifyCalls++;
+        };
+        const abortListeners = new Map<string, Set<Function>>();
+        const abortVideo: any = {
+          duration: 240,
+          currentTime: 25,
+          ended: false,
+          paused: false,
+          muted: true,
+          playbackRate: 1,
+          isConnected: true,
+          play: async () => { abortVideo.paused = false; },
+          pause: () => { abortVideo.paused = true; },
+          addEventListener: (ev: string, fn: Function) => {
+            if (!abortListeners.has(ev)) abortListeners.set(ev, new Set());
+            abortListeners.get(ev)!.add(fn);
+          },
+          removeEventListener: (ev: string, fn: Function) => {
+            abortListeners.get(ev)?.delete(fn);
+          }
+        };
+        const abortDoc: any = {
+          title: '原始标题',
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=902' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: (sel: string) => (String(sel).includes('video') ? abortVideo : null),
+          querySelectorAll: () => []
+        };
+        const abortCtrl = new AbortController();
+        store.config.randomDelayBase = 0.08;
+        const abortTask = playZhihuishuVideoTask(
+          abortDoc,
+          { signal: abortCtrl.signal, isCurrent: () => !abortCtrl.signal.aborted },
+          { pollIntervalMs: 40 }
+        );
+        await new Promise((r) => setTimeout(r, 90));
+        abortVideo.paused = true;
+        for (const fn of abortListeners.get('pause') || []) void fn();
+        await new Promise((r) => setTimeout(r, 20));
+        abortCtrl.abort();
+        await abortTask;
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(fakeNotifyCalls, 0, 'Abort 期间绝不能误触发安全验证桌面通知');
+        assert.notEqual(store.progress.currentTime, '等待安全验证', 'Abort 后绝不能写入等待安全验证状态');
+        assert.equal(abortDoc.title, '原始标题', 'Abort 后不得泄漏标题闪烁定时器');
+
+        // 4. Bug 3: exitCaptchaWait 恢复播放失败时必须真正重试，并在连续失败 3 次后熔断退出任务
+        store.config.randomDelayBase = 0.05;
+        store.setCourseRunning(true);
+        let resumeFailCount = 0;
+        let showBreakerCaptcha = true;
+        const breakerVideo: any = {
+          duration: 240,
+          currentTime: 50,
+          ended: false,
+          paused: false,
+          muted: true,
+          playbackRate: 1,
+          isConnected: true,
+          play: async () => {
+            if (!showBreakerCaptcha) {
+              resumeFailCount++;
+              throw new Error(`mock play blocked #${resumeFailCount}`);
+            }
+            breakerVideo.paused = false;
+          },
+          pause: () => { breakerVideo.paused = true; },
+          addEventListener: () => {},
+          removeEventListener: () => {}
+        };
+        const breakerDoc: any = {
+          title: '熔断测试页',
+          location: { href: 'https://studyvideoh5.zhihuishu.com/videoStudy.html?recruitAndCourseId=903' },
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelector: (sel: string) => (String(sel).includes('video') ? breakerVideo : null),
+          querySelectorAll: (sel: string) => {
+            const s = String(sel);
+            if (s === 'iframe') return [];
+            if (s.includes('yidun') || /dialog|modal|popup|verify/i.test(s)) {
+              return showBreakerCaptcha ? [timeoutPopup] : [];
+            }
+            return [];
+          }
+        };
+        const breakerCtrl = new AbortController();
+        let breakerResolved = false;
+        const breakerTask = playZhihuishuVideoTask(
+          breakerDoc,
+          { signal: breakerCtrl.signal, isCurrent: () => !breakerCtrl.signal.aborted },
+          { pollIntervalMs: 40 }
+        ).then(() => {
+          breakerResolved = true;
+        });
+
+        // 先让任务启动并挂上 videoElement，再进入等待态
+        showBreakerCaptcha = false;
+        breakerVideo.play = async () => {
+          breakerVideo.paused = false;
+        };
+        await new Promise((r) => setTimeout(r, 90));
+        // 切回弹窗出现 + 暂停，随后让验证后恢复 play() 连续失败
+        showBreakerCaptcha = true;
+        breakerVideo.paused = true;
+        await new Promise((r) => setTimeout(r, 120));
+        breakerVideo.play = async () => {
+          resumeFailCount++;
+          throw new Error(`mock play blocked #${resumeFailCount}`);
+        };
+        showBreakerCaptcha = false;
+        await new Promise((r) => setTimeout(r, 600));
+
+        assert.equal(resumeFailCount, 3, `验证关闭后 play() 失败必须重试满 3 次，实际=${resumeFailCount}`);
+        assert.equal(breakerResolved, true, '连续 3 次恢复播放失败后必须熔断结束任务');
+        assert.equal(store.isCourseRunning, false);
+        assert.equal(store.progress.currentTime, '恢复播放失败');
+        breakerCtrl.abort();
+        await breakerTask;
+      } finally {
+        store.config.randomDelayBase = prevDelayBase;
+        store.config.randomDelayJitter = prevDelayJitter;
+        store.config.captchaAutoSolve = prevCaptchaAutoSolve;
+        store.config.captchaWaitGiveUpMs = prevWaitGiveUp;
+        (globalThis as any).GM_notification = prevNotify;
+        store.acknowledgeAllErrors();
+        clearZhihuishuAutoStop();
         clearZhihuishuCompletionSuppression();
       }
     });
