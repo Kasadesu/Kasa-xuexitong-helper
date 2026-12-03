@@ -173,10 +173,14 @@ const getPlayerCandidates = (el: HTMLMediaElement): any[] => {
   return list;
 };
 
-/** 从 video.js player 取 HLS / VHS 内核对象 */
+/** 从 video.js player 取 HLS / VHS 内核对象（避免触发 video.js 5/6 的 tech(true) alert 弹窗） */
 const getTech = (player: any): any => {
   try {
-    const t = typeof player?.tech === 'function' ? player.tech(true) : player?.tech;
+    if (player?.tech_) return unwrapObj(player.tech_);
+    const t =
+      typeof player?.tech === 'function'
+        ? player.tech({ IWillNotUseThisInPlugins: true })
+        : player?.tech;
     return unwrapObj(t) || null;
   } catch {
     return null;

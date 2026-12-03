@@ -4068,7 +4068,8 @@ input:checked + .toggle-slider:before {
 	};
 	var getTech = (player) => {
 		try {
-			return unwrapObj(typeof player?.tech === "function" ? player.tech(true) : player?.tech) || null;
+			if (player?.tech_) return unwrapObj(player.tech_);
+			return unwrapObj(typeof player?.tech === "function" ? player.tech({ IWillNotUseThisInPlugins: true }) : player?.tech) || null;
 		} catch {
 			return null;
 		}
@@ -31567,7 +31568,7 @@ input:checked + .toggle-slider:before {
 			}
 		}
 		const remainingDialog = findVisiblePopupTestDialog(doc);
-		if (remainingDialog && primaryBtn) {
+		if (remainingDialog) {
 			const secondaryBtn = findPopupCloseButton(remainingDialog, doc, {
 				excludeEl: primaryBtn,
 				postSubmit: true
@@ -31591,8 +31592,117 @@ input:checked + .toggle-slider:before {
 					if (!isCurrent() || signal.aborted) return false;
 				}
 			}
+			if (findVisiblePopupTestDialog(doc) && !signal.aborted && isCurrent()) {
+				if (await forceClosePopupDialog(doc, remainingDialog, signal, isCurrent)) store.addLog("弹题弹窗已通过兜底方式关闭", "success");
+			}
 		}
 		return !findVisiblePopupTestDialog(doc);
+	};
+	var forceClosePopupDialog = async (doc, dialog, signal, isCurrent) => {
+		const gone = () => !findVisiblePopupTestDialog(doc);
+		const alive = () => {
+			if (signal?.aborted) return false;
+			if (isCurrent && !isCurrent()) return false;
+			return !gone();
+		};
+		const scopes = [];
+		const pushScope = (s) => {
+			if (s && typeof s.querySelectorAll === "function" && !scopes.includes(s)) scopes.push(s);
+		};
+		pushScope(doc);
+		try {
+			pushScope(doc?.defaultView?.top?.document);
+		} catch {}
+		try {
+			for (const root of getCapturedShadowRoots()) pushScope(root);
+		} catch {}
+		const closeSelectors = [
+			".el-dialog__headerbtn",
+			".el-dialog__close",
+			".el-icon-close",
+			"[aria-label=\"关闭\"]",
+			"[aria-label=\"Close\"]",
+			"[title=\"关闭\"]",
+			"[class*=\"close\"]"
+		];
+		for (const scope of scopes) for (const sel of closeSelectors) {
+			if (!alive()) break;
+			let candidates = [];
+			try {
+				candidates = Array.from(scope.querySelectorAll(sel));
+			} catch {
+				continue;
+			}
+			for (const btn of candidates) {
+				if (!alive()) break;
+				try {
+					if (isControlDisabled(btn) || isElementOrAncestorHidden(btn, doc)) continue;
+				} catch {
+					continue;
+				}
+				try {
+					await clickWithVerify(btn, {
+						signal,
+						scrollIntoView: false,
+						verify: () => gone(),
+						checkDelayMs: 220
+					});
+				} catch {}
+				try {
+					await sleep(240, signal);
+				} catch {}
+				if (gone()) return true;
+			}
+		}
+		if (alive()) for (const scope of scopes) {
+			if (!alive()) break;
+			try {
+				const overlays = Array.from(scope.querySelectorAll(".el-overlay, .v-modal, .el-overlay-dialog, [class*=\"overlay\"], [class*=\"mask\"]")).filter((el) => el !== dialog && !(typeof dialog.contains === "function" && dialog.contains(el)) && !(typeof el.contains === "function" && el.contains(dialog)) && !isElementOrAncestorHidden(el, doc));
+				for (const overlay of overlays) {
+					if (!alive()) break;
+					try {
+						const r = overlay.getBoundingClientRect?.();
+						if (!r || r.width < 10 || r.height < 10) continue;
+						clickLikeHumanSync(overlay);
+						await sleep(240, signal);
+					} catch {}
+					if (gone()) return true;
+				}
+			} catch {}
+		}
+		if (alive()) try {
+			const win = doc?.defaultView ?? null;
+			const EvtCtor = win?.KeyboardEvent ?? (typeof KeyboardEvent === "function" ? KeyboardEvent : null);
+			if (EvtCtor) {
+				const targets = [
+					doc,
+					doc?.body,
+					dialog,
+					win?.document
+				].filter(Boolean);
+				for (const t of targets) {
+					if (!alive()) break;
+					try {
+						t.dispatchEvent(new EvtCtor("keydown", {
+							key: "Escape",
+							code: "Escape",
+							keyCode: 27,
+							which: 27,
+							bubbles: true,
+							cancelable: true
+						}));
+					} catch {}
+				}
+				await sleep(300, signal);
+			}
+		} catch {}
+		if (gone()) return true;
+		if (alive()) try {
+			dialog.style.display = "none";
+			recordZhihuishuFlightEvent("强制隐藏未关闭的弹题弹窗", "关闭按钮/遮罩/ESC 均无效，题目已提交故直接隐藏结果层", doc);
+			await sleep(200, signal);
+		} catch {}
+		return gone();
 	};
 	var dedupeInnermostElements = (nodes) => {
 		const filtered = nodes.filter((node, i, arr) => !arr.some((other, j) => i !== j && typeof node.contains === "function" && node.contains(other)));

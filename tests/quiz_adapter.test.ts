@@ -5094,6 +5094,239 @@ C 是温迪（风神巴巴托斯）
       }
     });
 
+    it('25.2b 弹题提交后无「继续学习」按钮、主按钮变灰时，必须走通用兜底关闭（点×/遮罩/ESC）', async () => {
+      // 线上实拍：答完提交后主按钮变成灰色「已提交」，弹窗上没有任何可点的
+      // 关闭按钮（无"继续学习"），且弹窗不会自己消失 → 刷课被永久挡住。
+      // 日志表现为 [弹题关闭] 拟真点击未生效… → 未能自动关闭，已停止重试。
+      //
+      // 本用例覆盖三条兜底路径：① 右上角 × ② 遮罩层 ③ ESC。
+      // 每个子场景都让前一条路径失效，验证会继续尝试下一条。
+      const prevXhr2 = (globalThis as any).GM_xmlhttpRequest;
+      const prevKey2 = store.config.aiApiKey;
+      const prevDoc2 = (globalThis as any).document;
+
+      try {
+        store.config.aiApiKey = '';
+        (globalThis as any).GM_xmlhttpRequest = () => {};
+
+        /** 构造一个"提交后"的弹窗：只有禁用的已提交按钮，关闭手段由 closeVia 决定 */
+        const buildAfterSubmitScene = (closeVia: 'header-btn' | 'overlay' | 'esc' | 'none') => {
+          let dialogOpen = true;
+          let escHandlers = 0;
+          let overlayClicks = 0;
+          let headerBtnClicks = 0;
+
+          const submitBtn: any = {
+            tagName: 'BUTTON',
+            className: 'el-button is-disabled',
+            // 关键：提交后主按钮被禁用，且文本变成「已提交」
+            innerText: '已提交',
+            textContent: '已提交',
+            disabled: true,
+            style: {},
+            classList: { contains: (c: string) => c === 'is-disabled' },
+            getAttribute: (k: string) => (k === 'disabled' ? 'true' : null),
+            hasAttribute: (k: string) => k === 'disabled',
+            closest: () => null,
+            contains: () => false,
+            click: () => {},
+            querySelector: () => null,
+            querySelectorAll: () => []
+          };
+
+          const headerBtn: any = {
+            tagName: 'BUTTON',
+            className: 'el-dialog__headerbtn',
+            // 关闭按钮常常无文本，只有图标
+            innerText: '',
+            textContent: '',
+            disabled: false,
+            style: {},
+            classList: { contains: () => false },
+            getAttribute: (k: string) => (k === 'aria-label' ? '关闭' : null),
+            hasAttribute: () => false,
+            closest: () => null,
+            contains: () => false,
+            click: () => {
+              headerBtnClicks++;
+              if (closeVia === 'header-btn') dialogOpen = false;
+            },
+            querySelector: () => null,
+            querySelectorAll: () => []
+          };
+
+          const dialog: any = {
+            tagName: 'DIV',
+            className: 'el-dialog',
+            style: {},
+            closest: () => null,
+            contains: (n: any) => n === submitBtn || n === headerBtn,
+            getAttribute: () => null,
+            querySelector: (sel: string) => {
+              if (sel.includes('topic-title')) return { innerText: '1. [单选题] 测试题干', textContent: '1. [单选题] 测试题干' };
+              return null;
+            },
+            querySelectorAll: (sel: string) => {
+              const s = String(sel);
+              if (s.includes('.topic-item')) return [];
+              if (s.includes('button') || s.includes('.btn')) return [submitBtn];
+              if (s.includes('headerbtn') || s.includes('close') || s.includes('el-icon')) {
+                return closeVia === 'none' ? [] : [headerBtn];
+              }
+              return [];
+            }
+          };
+          Object.defineProperty(dialog, 'innerText', {
+            get: () => 'AI随堂练习 1. [单选题] 测试题干 已提交'
+          });
+          Object.defineProperty(dialog, 'textContent', {
+            get: () => 'AI随堂练习 1. [单选题] 测试题干 已提交'
+          });
+
+          const overlay: any = {
+            tagName: 'DIV',
+            className: 'el-overlay',
+            style: {},
+            closest: () => null,
+            contains: () => false,
+            getAttribute: () => null,
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 1200, height: 800 }),
+            querySelector: () => null,
+            querySelectorAll: () => [],
+            click: () => {
+              overlayClicks++;
+              if (closeVia === 'overlay') dialogOpen = false;
+            },
+            addEventListener: () => {},
+            removeEventListener: () => {}
+          };
+
+          const body: any = {
+            tagName: 'BODY',
+            style: {},
+            closest: () => null,
+            contains: () => false,
+            getAttribute: () => null,
+            querySelector: () => null,
+            querySelectorAll: () => [],
+            dispatchEvent: (ev: any) => {
+              if (ev?.key === 'Escape') {
+                escHandlers++;
+                if (closeVia === 'esc') dialogOpen = false;
+              }
+              return true;
+            }
+          };
+
+          const doc: any = {
+            body,
+            defaultView: {
+              getComputedStyle: (el: any) => ({
+                display: el === dialog && !dialogOpen ? 'none' : 'block',
+                visibility: 'visible'
+              }),
+              KeyboardEvent: class {
+                type: string;
+                init: any;
+                key: string;
+                code: string;
+                constructor(type: string, init: any) {
+                  this.type = type;
+                  this.init = init;
+                  this.key = init?.key;
+                  this.code = init?.code;
+                }
+              }
+            },
+            querySelectorAll: (sel: string) => {
+              const s = String(sel);
+              if (s.includes('.dialog-test') || s.includes('el-dialog')) return dialogOpen ? [dialog] : [];
+              if (s.includes('el-overlay') || s.includes('overlay')) return dialogOpen ? [overlay] : [];
+              return [];
+            },
+            querySelector: () => null,
+            dispatchEvent: (ev: any) => {
+              if (ev?.key === 'Escape') {
+                escHandlers++;
+                if (closeVia === 'esc') dialogOpen = false;
+              }
+              return true;
+            }
+          };
+
+          return {
+            doc,
+            isOpen: () => dialogOpen,
+            getCounts: () => ({ headerBtnClicks, overlayClicks, escHandlers })
+          };
+        };
+
+        // 场景 A：右上角 × 可用 → 必须关掉
+        {
+          const scene = buildAfterSubmitScene('header-btn');
+          (globalThis as any).document = scene.doc;
+          const solved = await solveZhihuishuPopupTest(
+            scene.doc,
+            new AbortController().signal,
+            () => true,
+            { reactionDelayMs: 5, closeDelayMs: 5, verifyCloseDelayMs: 5, directAnswer: true }
+          );
+          assert.equal(solved, true, '主按钮变灰时，必须通过右上角 × 兜底关闭弹窗');
+          assert.equal(scene.isOpen(), false, '弹窗必须真的关闭');
+        }
+
+        // 场景 B：× 不可用 → 应退到点遮罩
+        {
+          const scene = buildAfterSubmitScene('overlay');
+          (globalThis as any).document = scene.doc;
+          const solved = await solveZhihuishuPopupTest(
+            scene.doc,
+            new AbortController().signal,
+            () => true,
+            { reactionDelayMs: 5, closeDelayMs: 5, verifyCloseDelayMs: 5, directAnswer: true }
+          );
+          assert.equal(solved, true, '× 不可用时必须退到点遮罩关闭');
+          assert.equal(scene.isOpen(), false);
+        }
+
+        // 场景 C：× 与遮罩都不可用 → 应退到 ESC
+        {
+          const scene = buildAfterSubmitScene('esc');
+          (globalThis as any).document = scene.doc;
+          const solved = await solveZhihuishuPopupTest(
+            scene.doc,
+            new AbortController().signal,
+            () => true,
+            { reactionDelayMs: 5, closeDelayMs: 5, verifyCloseDelayMs: 5, directAnswer: true }
+          );
+          assert.equal(solved, true, '× 与遮罩都无效时必须退到 ESC');
+          assert.equal(scene.isOpen(), false);
+          assert.ok(
+            scene.getCounts().escHandlers > 0,
+            'ESC 兜底必须真的派发过 keydown Escape 事件'
+          );
+        }
+
+        // 场景 D：三种手段全部失效 → 必须如实返回 false（不得谎报成功）
+        {
+          const scene = buildAfterSubmitScene('none');
+          (globalThis as any).document = scene.doc;
+          const solved = await solveZhihuishuPopupTest(
+            scene.doc,
+            new AbortController().signal,
+            () => true,
+            { reactionDelayMs: 5, closeDelayMs: 5, verifyCloseDelayMs: 5, directAnswer: true }
+          );
+          assert.equal(solved, false, '所有关闭手段都无效时必须返回 false，交由上层熔断提示人工');
+          assert.equal(scene.isOpen(), true);
+        }
+      } finally {
+        (globalThis as any).document = prevDoc2;
+        (globalThis as any).GM_xmlhttpRequest = prevXhr2;
+        store.config.aiApiKey = prevKey2;
+      }
+    });
+
     it('25.3 视频挂机与自动连播：findNextZhihuishuVideoItem 扫描与 playZhihuishuVideoTask 原速静音、弹题暂停恢复、完播切集及 Abort 释放', async () => {
       const prevAutoNext = store.config.autoNextChapter;
       const prevDelayBase = store.config.randomDelayBase;
@@ -10451,6 +10684,51 @@ C 是温迪（风神巴巴托斯）
         const bareRes = switchToLowestQuality(bareVideo, { forceInTest: true, silentFailureLog: true });
         assert.equal(bareRes.ok, false);
         assert.equal(bareRes.reason, '未取得播放器实例');
+
+        // 8. video.js 5/6 防 alert 回归：优先读取 tech_ 不调 tech()；无 tech_ 时必须传 { IWillNotUseThisInPlugins: true }
+        let techCalledWhenTechUnderscorePresent = 0;
+        const hlsTechUnderscore: any = {
+          autoLevelEnabled: true,
+          currentLevel: 0,
+          levels: [{ height: 720 }, { height: 360 }]
+        };
+        const vjs5Video1: any = {
+          currentSrc: 'https://cdn.example.com/vjs5-a.m3u8',
+          player: {
+            tech_: { hls: hlsTechUnderscore },
+            tech: () => {
+              techCalledWhenTechUnderscorePresent++;
+              throw new Error('不应在存在 tech_ 时调用 tech()');
+            }
+          }
+        };
+        const resVjs5A = switchToLowestQuality(vjs5Video1, { forceInTest: true });
+        assert.equal(resVjs5A.ok, true);
+        assert.equal(techCalledWhenTechUnderscorePresent, 0, '存在 player.tech_ 时应直接读取避免触发 video.js alert');
+        assert.equal(hlsTechUnderscore.currentLevel, 1);
+
+        let receivedTechArg: any = null;
+        const hlsTechOpt: any = {
+          autoLevelEnabled: true,
+          currentLevel: 0,
+          levels: [{ height: 1080 }, { height: 480 }]
+        };
+        const vjs5Video2: any = {
+          currentSrc: 'https://cdn.example.com/vjs5-b.m3u8',
+          player: {
+            tech: (arg: any) => {
+              receivedTechArg = arg;
+              if (!arg || arg.IWillNotUseThisInPlugins !== true) {
+                throw new Error('video.js alert: missing IWillNotUseThisInPlugins');
+              }
+              return { hls: hlsTechOpt };
+            }
+          }
+        };
+        const resVjs5B = switchToLowestQuality(vjs5Video2, { forceInTest: true });
+        assert.equal(resVjs5B.ok, true);
+        assert.deepEqual(receivedTechArg, { IWillNotUseThisInPlugins: true });
+        assert.equal(hlsTechOpt.currentLevel, 1);
       } finally {
         (globalThis as any).unsafeWindow = prevUnsafeWindow;
         resetQualityState();
