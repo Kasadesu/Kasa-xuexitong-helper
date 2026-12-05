@@ -4,6 +4,16 @@ import { store } from './store';
 import { replayZhihuishuFlightRecorderIfRedirected } from './adapters/zhihuishu-video';
 import { installClickTrustProbe } from './core/human-input';
 import { installShadowRootCapture } from './core/shadow-capture';
+import { installTrustSpoof, getWrappedListenerCount } from './core/trust-spoof';
+
+/**
+ * isTrusted 伪造必须在**平台注册监听器之前**完成，否则装晚了无效
+ * （智慧树的 capture 阶段 click 监听会先拿到原始事件）。
+ * 因此放在模块顶层、init() 之前，并由 @run-at document-start 保证时序。
+ *
+ * 默认关闭：这是对抗性功能，仅在使用者显式开启时才安装。
+ */
+const trustSpoofOk = store.config.spoofIsTrusted ? installTrustSpoof() : false;
 
 /**
  * 影子根捕获必须**按需安装**，不能默认开启。
@@ -54,6 +64,21 @@ const init = () => {
         }
       } else {
         store.addLog('未安装 shadow root 钩子（点选验证自动处理关闭时无需它，可避免原型篡改被检测）', 'info');
+      }
+      // isTrusted 伪造的结果另起一条日志：它与 shadow 钩子相互独立，
+      // 而且包装数量是判断"装得够不够早"的关键指标（为 0 说明平台监听器已先注册）。
+      if (store.config.spoofIsTrusted) {
+        if (trustSpoofOk) {
+          store.addLog(
+            `已启用 isTrusted 伪造：已包装 ${getWrappedListenerCount()} 个输入类监听器（对抗性功能，随平台更新可能失效）`,
+            'warning'
+          );
+        } else {
+          store.addLog(
+            'isTrusted 伪造安装失败：未能接管 EventTarget.prototype，可能是执行时机晚于平台',
+            'error'
+          );
+        }
       }
       replayZhihuishuFlightRecorderIfRedirected(document);
     }

@@ -471,6 +471,24 @@ export class FloatingCard extends HTMLElement {
 
         <div class="setting-item">
           <div class="setting-label">
+            <span>伪造 isTrusted（对抗性功能，需刷新生效）</span>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-spoof-istrusted" ${cfg.spoofIsTrusted ? 'checked' : ''}>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            智慧树在页面里注册了「捕获阶段」的 click 监听，判据是 <code>!e.isTrusted</code>，
+            命中即拦截点击、暂停播放，并在 3 秒后把你踢回课程页。脚本派发的点击天然是
+            <code>isTrusted=false</code>，所以无论拟真程度多高都会被拦。<br>
+            开启后会把事件的 <code>isTrusted</code> 读取值伪装为 true，从而让点击真正生效。<br>
+            <b>注意</b>：这是让平台把合成事件当成真实用户操作的对抗手段，可能随平台检测更新失效；
+            必须刷新页面才能生效；不覆盖内联 onclick，也无法解决服务端侧校验。
+          </div>
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label">
             <span>等待安全验证的兜底时长（分钟）</span>
           </div>
           <input type="number" min="1" max="120" step="1" class="setting-input" id="cfg-captcha-wait-mins" value="${Math.max(1, Math.round((cfg.captchaWaitGiveUpMs ?? 600000) / 60000))}">
@@ -677,6 +695,25 @@ export class FloatingCard extends HTMLElement {
       );
     });
 
+    const spoofIsTrustedCheck = tabContent.querySelector('#cfg-spoof-istrusted') as HTMLInputElement | null;
+    spoofIsTrustedCheck?.addEventListener('change', () => {
+      const enabled = spoofIsTrustedCheck.checked;
+      store.updateConfig({ spoofIsTrusted: enabled });
+      if (enabled) {
+        // 该钩子必须在平台注册监听器之前安装，中途开启覆盖不到已注册的监听器，
+        // 因此这里只写提示，真正的安装在下次页面加载时由 main.ts 完成。
+        store.addLog(
+          '已开启 isTrusted 伪造，但需刷新页面才能生效（平台监听器已注册，中途安装覆盖不到）',
+          'warning'
+        );
+      } else {
+        store.addLog(
+          '已关闭 isTrusted 伪造，需刷新页面才能完全移除已生效的包装',
+          'info'
+        );
+      }
+    });
+
     const zhsRateSelect = tabContent.querySelector('#cfg-zhs-playback-rate') as HTMLSelectElement | null;
     zhsRateSelect?.addEventListener('change', () => {
       const rate = Number(zhsRateSelect.value);
@@ -845,7 +882,10 @@ export class FloatingCard extends HTMLElement {
         captchaAutoSolve,
         captchaWaitGiveUpMs,
         allowHiddenTabSwitch,
-        zhihuishuPlaybackRate
+        zhihuishuPlaybackRate,
+        spoofIsTrusted: spoofIsTrustedCheck
+          ? spoofIsTrustedCheck.checked
+          : Boolean(store.config.spoofIsTrusted)
       });
 
       store.addLog('AI 配置已成功保存！', 'success');

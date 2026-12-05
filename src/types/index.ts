@@ -54,6 +54,20 @@ export interface AppConfig {
    * 反推实际观看时长，1.5x 可能导致学时记录偏少。是否启用，请自行实测确认。
    */
   zhihuishuPlaybackRate?: number;
+  /**
+   * 是否伪造合成事件的 `isTrusted` 读取值（默认 false）。
+   *
+   * **对抗性功能**，与拟人延时那类"让行为更自然"的优化性质不同：它让平台把
+   * 脚本派发的事件当作真实用户操作。
+   *
+   * 背景：智慧树在 stuStudy.*.js 中注册了 capture 阶段的 click 监听，
+   * 判据为 `!e.isTrusted`，命中即 preventDefault + 暂停播放 + 3 秒后
+   * location.replace('/stuStudy') 踢回课程页。降低可疑度对它无效。
+   *
+   * 已知边界：必须早于平台注册监听（依赖 @run-at document-start）；
+   * 覆盖不到内联属性 onclick；跨域 iframe 无法注入；不解决服务端校验。
+   */
+  spoofIsTrusted?: boolean;
   panelMinimized: boolean;
   panelPosition: { x: number; y: number };
 }

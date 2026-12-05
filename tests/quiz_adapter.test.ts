@@ -180,6 +180,12 @@ import {
   decryptDomElement,
   clearChaoxingFontMap
 } from '../src/adapters/font-decoder';
+import {
+  installTrustSpoof,
+  isTrustSpoofInstalled,
+  getWrappedListenerCount,
+  resetTrustSpoofForTest
+} from '../src/core/trust-spoof';
 
 describe('Quiz Adapter 单元测试', () => {
 
@@ -13517,6 +13523,121 @@ C 是温迪（风神巴巴托斯）
         store.acknowledgeAllErrors();
         clearZhihuishuAutoStop();
         clearZhihuishuCompletionSuppression();
+      }
+    });
+
+    it('25.22 isTrusted 伪造：Proxy 包装监听器使平台 capture 判据失效，且不破坏事件方法', async () => {
+      // 平台源码（stuStudy.b2a8ef01.*.js）里的检测：
+      //   document.addEventListener('click', e => {
+      //     e.preventDefault();
+      //     if (e instanceof Event && !e.isTrusted) { 弹窗 + pause + 3s 后跳转 }
+      //   }, true);
+      //
+      // Event.isTrusted 是 [LegacyUnforgeable]：实例自有、writable/configurable 均 false，
+      // 无法直接改写。本用例验证 Proxy 方案确实能让该判据失效。
+
+      const prevWin = (globalThis as any).window;
+      const prevUnsafe = (globalThis as any).unsafeWindow;
+
+      try {
+        // 1. 原生事件的 isTrusted 为 false（这是平台判据的基础）
+        //
+        // 注意：浏览器里 isTrusted 带 [LegacyUnforgeable]，是**实例自有**且
+        // writable/configurable 均为 false，无法直接改写；而 Node 的 Event 实现
+        // 把它放在 Event.prototype 上（getter + configurable:false），实例仍可
+        // defineProperty 遮蔽。两者行为不同，因此本用例不依赖"能否改写"来论证，
+        // 而是直接验证 Proxy 方案的效果——这才是真正要保证的东西。
+        const rawEv: any = new Event('click');
+        assert.equal(rawEv.isTrusted, false, '原生派发前 isTrusted 必须是 false');
+
+        // 2. 安装伪造钩子。测试环境用 globalThis 模拟页面 window。
+        const listeners: Array<{ type: string; fn: any; options: any }> = [];
+        // 真实 DOM 按 (type, listener, capture) 三元组匹配，不比较 options 对象引用，
+        // 因此 mock 也必须按 capture 布尔值比较，否则会误判 removeEventListener 失效。
+        const capOf = (o: any): boolean =>
+          typeof o === 'object' && o !== null ? !!o.capture : !!o;
+        const fakeProto: any = {
+          addEventListener(type: string, fn: any, options: any) {
+            listeners.push({ type, fn, options });
+          },
+          removeEventListener(type: string, fn: any, options: any) {
+            const i = listeners.findIndex(
+              (l) => l.type === type && l.fn === fn && capOf(l.options) === capOf(options)
+            );
+            if (i >= 0) listeners.splice(i, 1);
+          }
+        };
+        const fakeWindow: any = { EventTarget: { prototype: fakeProto } };
+        (globalThis as any).window = fakeWindow;
+        (globalThis as any).unsafeWindow = fakeWindow;
+        resetTrustSpoofForTest();
+
+        const ok = installTrustSpoof();
+        assert.equal(ok, true, '必须安装成功');
+        assert.equal(isTrustSpoofInstalled(), true);
+        assert.equal(getWrappedListenerCount(), 0, '安装时尚未包装任何监听器');
+
+        // 3. 模拟平台注册 capture 监听器
+        const captured: any[] = [];
+        const platformListener = function (e: any) {
+          captured.push({
+            isTrusted: e.isTrusted,
+            // 平台用它做类型判断，必须仍然成立
+            isInstanceOfEvent: e instanceof Event,
+            // 平台会调用事件方法，不能因 Proxy 而 Illegal invocation
+            defaultPrevented: (() => {
+              try {
+                e.preventDefault();
+                return e.defaultPrevented;
+              } catch (err) {
+                return `THREW:${String(err)}`;
+              }
+            })()
+          });
+        };
+        fakeProto.addEventListener('click', platformListener, { capture: true });
+        assert.equal(getWrappedListenerCount(), 1, '注册后应包装 1 个监听器');
+
+        // 4. 派发一个真实的合成事件（isTrusted 本身为 false）
+        const ev: any = new Event('click', { bubbles: true, cancelable: true });
+        assert.equal(ev.isTrusted, false, '这是真实的合成事件，isTrusted 为 false');
+        const registered = listeners.find((l) => l.type === 'click');
+        assert.ok(registered, '监听器应已注册');
+        registered!.fn.call({}, ev);
+
+        assert.equal(captured.length, 1, '平台监听器必须被调用');
+        assert.equal(
+          captured[0].isTrusted,
+          true,
+          'Proxy 必须让平台的 !e.isTrusted 判定失效（否则会弹「检测到异常脚本」并跳转）'
+        );
+        assert.equal(
+          captured[0].isInstanceOfEvent,
+          true,
+          'Proxy 包装后仍必须通过 e instanceof Event（平台有此判断）'
+        );
+        assert.equal(
+          captured[0].defaultPrevented,
+          true,
+          '调用 preventDefault 必须正常生效，不得因 receiver 错误而 Illegal invocation'
+        );
+
+        // 5. 非输入类事件不应被包装（避免无谓开销与副作用）
+        const otherListener = () => {};
+        fakeProto.addEventListener('scroll', otherListener, false);
+        assert.equal(getWrappedListenerCount(), 1, '非输入类事件（scroll）不应被包装');
+
+        // 6. removeEventListener 必须能正确移除（用原始 listener 引用）
+        fakeProto.removeEventListener('click', platformListener, { capture: true });
+        assert.equal(
+          listeners.filter((l) => l.type === 'click').length,
+          0,
+          'removeEventListener 用原引用必须能移除被包装的监听器'
+        );
+      } finally {
+        (globalThis as any).window = prevWin;
+        (globalThis as any).unsafeWindow = prevUnsafe;
+        resetTrustSpoofForTest();
       }
     });
   });

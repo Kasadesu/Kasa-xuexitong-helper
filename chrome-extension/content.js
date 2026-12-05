@@ -62,6 +62,7 @@
 		captchaWaitGiveUpMs: 6e5,
 		allowHiddenTabSwitch: false,
 		zhihuishuPlaybackRate: 1,
+		spoofIsTrusted: false,
 		panelMinimized: false,
 		panelPosition: {
 			x: typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth - 340 : 1e3,
@@ -3655,9 +3656,9 @@ input:checked + .toggle-slider:before {
 	};
 	var capturedRoots = [];
 	var MAX_ROOTS = 40;
-	var hookInstalled = false;
-	var hookFailed = false;
-	var getPageWindow = () => {
+	var hookInstalled$1 = false;
+	var hookFailed$1 = false;
+	var getPageWindow$1 = () => {
 		try {
 			if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
 		} catch {}
@@ -3667,11 +3668,11 @@ input:checked + .toggle-slider:before {
 		return null;
 	};
 	var installShadowRootCapture = () => {
-		if (hookInstalled) return true;
-		if (hookFailed) return false;
-		const proto = getPageWindow()?.Element?.prototype;
+		if (hookInstalled$1) return true;
+		if (hookFailed$1) return false;
+		const proto = getPageWindow$1()?.Element?.prototype;
 		if (!proto || typeof proto.attachShadow !== "function") {
-			hookFailed = true;
+			hookFailed$1 = true;
 			return false;
 		}
 		try {
@@ -3694,10 +3695,10 @@ input:checked + .toggle-slider:before {
 				});
 			} catch {}
 			proto.attachShadow = wrapper;
-			hookInstalled = true;
+			hookInstalled$1 = true;
 			return true;
 		} catch {
-			hookFailed = true;
+			hookFailed$1 = true;
 			return false;
 		}
 	};
@@ -4312,6 +4313,24 @@ input:checked + .toggle-slider:before {
 
         <div class="setting-item">
           <div class="setting-label">
+            <span>伪造 isTrusted（对抗性功能，需刷新生效）</span>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-spoof-istrusted" ${cfg.spoofIsTrusted ? "checked" : ""}>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            智慧树在页面里注册了「捕获阶段」的 click 监听，判据是 <code>!e.isTrusted</code>，
+            命中即拦截点击、暂停播放，并在 3 秒后把你踢回课程页。脚本派发的点击天然是
+            <code>isTrusted=false</code>，所以无论拟真程度多高都会被拦。<br>
+            开启后会把事件的 <code>isTrusted</code> 读取值伪装为 true，从而让点击真正生效。<br>
+            <b>注意</b>：这是让平台把合成事件当成真实用户操作的对抗手段，可能随平台检测更新失效；
+            必须刷新页面才能生效；不覆盖内联 onclick，也无法解决服务端侧校验。
+          </div>
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label">
             <span>等待安全验证的兜底时长（分钟）</span>
           </div>
           <input type="number" min="1" max="120" step="1" class="setting-input" id="cfg-captcha-wait-mins" value="${Math.max(1, Math.round((cfg.captchaWaitGiveUpMs ?? 6e5) / 6e4))}">
@@ -4475,6 +4494,13 @@ input:checked + .toggle-slider:before {
 				store.updateConfig({ allowHiddenTabSwitch: allowHiddenSwitchCheck.checked });
 				store.addLog(allowHiddenSwitchCheck.checked ? "已允许后台切集：页面在后台时也会继续操作（注意后台点击更易触发风控）" : "已关闭后台切集：页面在后台时将暂停切集并等待恢复可见", allowHiddenSwitchCheck.checked ? "warning" : "info");
 			});
+			const spoofIsTrustedCheck = tabContent.querySelector("#cfg-spoof-istrusted");
+			spoofIsTrustedCheck?.addEventListener("change", () => {
+				const enabled = spoofIsTrustedCheck.checked;
+				store.updateConfig({ spoofIsTrusted: enabled });
+				if (enabled) store.addLog("已开启 isTrusted 伪造，但需刷新页面才能生效（平台监听器已注册，中途安装覆盖不到）", "warning");
+				else store.addLog("已关闭 isTrusted 伪造，需刷新页面才能完全移除已生效的包装", "info");
+			});
 			const zhsRateSelect = tabContent.querySelector("#cfg-zhs-playback-rate");
 			zhsRateSelect?.addEventListener("change", () => {
 				const rate = Number(zhsRateSelect.value);
@@ -4608,7 +4634,8 @@ input:checked + .toggle-slider:before {
 					captchaAutoSolve,
 					captchaWaitGiveUpMs,
 					allowHiddenTabSwitch,
-					zhihuishuPlaybackRate
+					zhihuishuPlaybackRate,
+					spoofIsTrusted: spoofIsTrustedCheck ? spoofIsTrustedCheck.checked : Boolean(store.config.spoofIsTrusted)
 				});
 				store.addLog("AI 配置已成功保存！", "success");
 				if (saveBtn) {
@@ -33582,6 +33609,126 @@ input:checked + .toggle-slider:before {
 			}
 		}
 	};
+	var SPOOF_TYPES = new Set([
+		"click",
+		"dblclick",
+		"mousedown",
+		"mouseup",
+		"mousemove",
+		"pointerdown",
+		"pointerup",
+		"pointermove",
+		"pointerover",
+		"pointerout",
+		"keydown",
+		"keyup",
+		"touchstart",
+		"touchend",
+		"touchmove"
+	]);
+	var hookInstalled = false;
+	var hookFailed = false;
+	var wrappedListenerCount = 0;
+	var getPageWindow = () => {
+		try {
+			if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
+		} catch {}
+		try {
+			if (typeof window !== "undefined") return window;
+		} catch {}
+		return null;
+	};
+	var makeTrustedProxy = (ev) => {
+		if (!ev || typeof ev !== "object") return ev;
+		return new Proxy(ev, {
+			get(target, prop) {
+				if (prop === "isTrusted") return true;
+				const value = Reflect.get(target, prop, target);
+				if (typeof value === "function") return value.bind(target);
+				return value;
+			},
+			has(target, prop) {
+				if (prop === "isTrusted") return true;
+				return Reflect.has(target, prop);
+			}
+		});
+	};
+	var wrapListener = (listener) => {
+		const wrapped = function(ev) {
+			let arg = ev;
+			try {
+				arg = makeTrustedProxy(ev);
+			} catch {
+				arg = ev;
+			}
+			try {
+				if (typeof listener === "function") return listener.call(this, arg);
+				if (listener && typeof listener.handleEvent === "function") return listener.handleEvent(arg);
+			} catch (err) {
+				throw err;
+			}
+		};
+		wrappedListenerCount++;
+		return wrapped;
+	};
+	var captureFlagOf = (options) => {
+		if (typeof options === "object" && options !== null) return !!options.capture;
+		return !!options;
+	};
+	var installTrustSpoof = () => {
+		if (hookInstalled) return true;
+		if (hookFailed) return false;
+		const proto = getPageWindow()?.EventTarget?.prototype;
+		if (!proto || typeof proto.addEventListener !== "function") {
+			hookFailed = true;
+			return false;
+		}
+		try {
+			const origAdd = proto.addEventListener;
+			const origRemove = proto.removeEventListener;
+			const wrapMap = new WeakMap();
+			proto.addEventListener = function(type, listener, options) {
+				if (!listener || !SPOOF_TYPES.has(String(type))) return origAdd.call(this, type, listener, options);
+				const wrapped = wrapListener(listener);
+				let m = wrapMap.get(listener);
+				if (!m) {
+					m = new Map();
+					wrapMap.set(listener, m);
+				}
+				m.set(`${String(type)}|${captureFlagOf(options)}`, wrapped);
+				return origAdd.call(this, type, wrapped, options);
+			};
+			proto.removeEventListener = function(type, listener, options) {
+				if (!listener) return origRemove.call(this, type, listener, options);
+				const m = wrapMap.get(listener);
+				const key = `${String(type)}|${captureFlagOf(options)}`;
+				const wrapped = m?.get(key);
+				if (wrapped) {
+					m.delete(key);
+					return origRemove.call(this, type, wrapped, options);
+				}
+				return origRemove.call(this, type, listener, options);
+			};
+			for (const [fn, name] of [[proto.addEventListener, "addEventListener"], [proto.removeEventListener, "removeEventListener"]]) try {
+				Object.defineProperty(fn, "toString", {
+					value: () => `function ${name}() { [native code] }`,
+					configurable: true,
+					writable: true
+				});
+				Object.defineProperty(fn, "name", {
+					value: name,
+					configurable: true
+				});
+			} catch {}
+			hookInstalled = true;
+			return true;
+		} catch {
+			hookFailed = true;
+			return false;
+		}
+	};
+	var getWrappedListenerCount = () => wrappedListenerCount;
+	var trustSpoofOk = store.config.spoofIsTrusted ? installTrustSpoof() : false;
 	var shadowHookOk = store.config.captchaAutoSolve ? installShadowRootCapture() : false;
 	var init = () => {
 		installClickTrustProbe(document);
@@ -33599,6 +33746,10 @@ input:checked + .toggle-slider:before {
 					if (shadowHookOk) store.addLog("已启用点选验证自动处理，同时安装了 closed shadow root 捕获钩子（注意：该钩子会篡改原型，可能被反作弊识别）", "warning");
 					else store.addLog("点选验证自动处理已开启，但 closed shadow root 钩子安装失败；若遇易盾类验证码将无法自动取图", "warning");
 				} else store.addLog("未安装 shadow root 钩子（点选验证自动处理关闭时无需它，可避免原型篡改被检测）", "info");
+				if (store.config.spoofIsTrusted) {
+					if (trustSpoofOk) store.addLog(`已启用 isTrusted 伪造：已包装 ${getWrappedListenerCount()} 个输入类监听器（对抗性功能，随平台更新可能失效）`, "warning");
+					else store.addLog("isTrusted 伪造安装失败：未能接管 EventTarget.prototype，可能是执行时机晚于平台", "error");
+				}
 				replayZhihuishuFlightRecorderIfRedirected(document);
 			}
 		};
