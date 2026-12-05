@@ -5198,6 +5198,9 @@ C 是温迪（风神巴巴托斯）
               overlayClicks++;
               if (closeVia === 'overlay') dialogOpen = false;
             },
+            // 提供可派发事件的最小面：clickLikeHumanSync 会先判 isRealBrowserDom +
+            // canDispatch，缺失时只走 el.click()。这里两者都给足，走真实派发路径。
+            dispatchEvent: () => true,
             addEventListener: () => {},
             removeEventListener: () => {}
           };
@@ -5237,12 +5240,36 @@ C 是温迪（风神巴巴托斯）
                   this.key = init?.key;
                   this.code = init?.code;
                 }
+              },
+              // clickLikeHuman / clickWithVerify 需要真实 Window 上的事件构造器，
+              // 否则会判定为非浏览器环境并只走裸 el.click()，遮罩/× 的派发路径就测不到。
+              MouseEvent: class {
+                type: string;
+                init: any;
+                constructor(type: string, init: any) {
+                  this.type = type;
+                  this.init = init;
+                }
+              },
+              PointerEvent: class {
+                type: string;
+                init: any;
+                constructor(type: string, init: any) {
+                  this.type = type;
+                  this.init = init;
+                }
               }
             },
             querySelectorAll: (sel: string) => {
               const s = String(sel);
-              if (s.includes('.dialog-test') || s.includes('el-dialog')) return dialogOpen ? [dialog] : [];
-              if (s.includes('el-overlay') || s.includes('overlay')) return dialogOpen ? [overlay] : [];
+              // 注意顺序：'.el-overlay' 里不含 'el-dialog'，但外部组合选择器可能同时含两者，
+              // 因此先判 overlay，再判 dialog，避免遮罩被 dialog 分支吞掉。
+              if (s.includes('overlay') || s.includes('v-modal') || s.includes('mask')) {
+                return dialogOpen ? [overlay] : [];
+              }
+              if (s.includes('.dialog-test') || s.includes('el-dialog') || s.includes('role="dialog"')) {
+                return dialogOpen ? [dialog] : [];
+              }
               return [];
             },
             querySelector: () => null,
@@ -5255,13 +5282,24 @@ C 是温迪（风神巴巴托斯）
             }
           };
 
+          // forceClosePopupDialog 的前置条件是 isRealBrowserDom(remainingDialog)，
+          // 它通过 ownerDocument.defaultView 取 MouseEvent 构造器。缺少 ownerDocument
+          // 会让整个 Phase 3 兜底被静默跳过（这正是本用例最初误报失败的根因）。
+          dialog.ownerDocument = doc;
+          overlay.ownerDocument = doc;
+          headerBtn.ownerDocument = doc;
+          submitBtn.ownerDocument = doc;
+
           return {
             doc,
-            isOpen: () => dialogOpen,
+            // 弹窗"是否还挡着用户"= 既没被业务关闭、也没被强制隐藏
+            isOpen: () => dialogOpen && dialog.style.display !== 'none',
+            /** 是否被第 ④ 级"强制隐藏"处理过（display:none） */
+            getHiddenByForce: () => dialog.style.display === 'none',
+            getDialogStyle: () => dialog.style.display,
             getCounts: () => ({ headerBtnClicks, overlayClicks, escHandlers })
           };
         };
-
         // 场景 A：右上角 × 可用 → 必须关掉
         {
           const scene = buildAfterSubmitScene('header-btn');
@@ -5308,7 +5346,13 @@ C 是温迪（风神巴巴托斯）
           );
         }
 
-        // 场景 D：三种手段全部失效 → 必须如实返回 false（不得谎报成功）
+        // 场景 D：三种主动关闭手段全部失效 → 落到第 ④ 级「强制隐藏结果层」。
+        //
+        // 设计取舍：此时题目已经提交成功（主按钮显示"已提交"），弹窗只是结果展示，
+        // 若让它一直盖住播放器，整节课就永久卡死。因此宁可强制隐藏并让刷课继续，
+        // 也不能卡在等人手动关闭。这属于**已知副作用**，故断言要求：
+        //   1) 返回 true（视为已处理）
+        //   2) 弹窗确实被隐藏（display:none）
         {
           const scene = buildAfterSubmitScene('none');
           (globalThis as any).document = scene.doc;
@@ -5318,8 +5362,12 @@ C 是温迪（风神巴巴托斯）
             () => true,
             { reactionDelayMs: 5, closeDelayMs: 5, verifyCloseDelayMs: 5, directAnswer: true }
           );
-          assert.equal(solved, false, '所有关闭手段都无效时必须返回 false，交由上层熔断提示人工');
-          assert.equal(scene.isOpen(), true);
+          assert.equal(solved, true, '所有主动关闭手段失效时应强制隐藏结果层，让刷课继续');
+          assert.equal(
+            scene.getHiddenByForce(),
+            true,
+            `必须真的把弹窗隐藏掉（display:none），否则播放器仍被遮挡；实际 style.display=${JSON.stringify(scene.getDialogStyle())}`
+          );
         }
       } finally {
         (globalThis as any).document = prevDoc2;
@@ -13198,9 +13246,12 @@ C 是温迪（风神巴巴托斯）
           false,
           '不得再有写死 1.0 的赋值，否则会覆盖用户选择的倍速'
         );
-        const rateAssignCountAA = (
-          zhsSrcAA.match(/videoElement\.playbackRate = getZhihuishuPlaybackRate\(\);/g) || []
-        ).length;
+        // main 后续把倍速应用收敛到 applyZhihuishuPlaybackRate()（内部会同时写
+        // video.playbackRate 并触发官方 .speedTab handler，让播放器 UI 也同步）。
+        // 因此这里接受两种等价写法，只要"每处恢复播放都重新应用配置倍速"即可。
+        const rateAssignCountAA =
+          (zhsSrcAA.match(/applyZhihuishuPlaybackRate\(\s*videoElement/g) || []).length +
+          (zhsSrcAA.match(/videoElement\.playbackRate = getZhihuishuPlaybackRate\(\);/g) || []).length;
         assert.ok(
           rateAssignCountAA >= 4,
           `启动/暂停恢复/弹题恢复/验证恢复四处都必须重新应用倍速，实际 ${rateAssignCountAA} 处`

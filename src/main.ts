@@ -6,14 +6,20 @@ import { installClickTrustProbe } from './core/human-input';
 import { installShadowRootCapture } from './core/shadow-capture';
 
 /**
- * 影子根捕获必须在**脚本最早期**安装（@run-at document-start）。
+ * 影子根捕获必须**按需安装**，不能默认开启。
  *
- * 易盾等验证码把弹窗渲染进 mode:'closed' 的 shadow root：host 的 outerHTML
- * 是空的（`<div id="captchaYidun"></div>`，height=0），页面侧永远查不到里面的
- * canvas / 图片 / 指令文字。唯一机会是在 attachShadow 调用的那一瞬间接住返回的
- * ShadowRoot 引用——晚于验证码自身创建就再也抓不到了。
+ * 它解决的问题：易盾等验证码把弹窗渲染进 mode:'closed' 的 shadow root，
+ * host 的 outerHTML 是空的，页面侧永远查不到里面的 canvas / 图片 / 指令文字。
+ * 唯一机会是在 attachShadow 调用那一瞬间接住返回的 ShadowRoot 引用。
+ *
+ * 但它付出的代价很高：**篡改 Element.prototype.attachShadow**，属于全局原型污染。
+ * 线上实测：启用后平台反作弊报出「检测到异常脚本」（其检测链路走 eval 特征探测），
+ * 即使用 toString 伪装成 native 也照样被抓。
+ *
+ * 因此改为：只有用户显式开启「自动处理点选式安全验证」时才安装。
+ * 默认关闭 → 没有任何原型篡改，反作弊无可乘之机。
  */
-const shadowHookOk = installShadowRootCapture();
+const shadowHookOk = store.config.captchaAutoSolve ? installShadowRootCapture() : false;
 
 const init = () => {
   // 每个文档（含 iframe）都安装取证探针：智慧树的目录/播放器可能位于 iframe，
@@ -34,13 +40,20 @@ const init = () => {
       const panel = document.createElement('kasa-helper-panel');
       document.body.appendChild(panel);
       store.addLog('面板已就绪', 'info');
-      if (shadowHookOk) {
-        store.addLog('已启用 closed shadow root 捕获（用于易盾类验证码取图）', 'info');
+      if (store.config.captchaAutoSolve) {
+        if (shadowHookOk) {
+          store.addLog(
+            '已启用点选验证自动处理，同时安装了 closed shadow root 捕获钩子（注意：该钩子会篡改原型，可能被反作弊识别）',
+            'warning'
+          );
+        } else {
+          store.addLog(
+            '点选验证自动处理已开启，但 closed shadow root 钩子安装失败；若遇易盾类验证码将无法自动取图',
+            'warning'
+          );
+        }
       } else {
-        store.addLog(
-          '未能安装 shadow root 捕获钩子，若遇易盾类验证码将无法自动取图（请手动完成验证）',
-          'warning'
-        );
+        store.addLog('未安装 shadow root 钩子（点选验证自动处理关闭时无需它，可避免原型篡改被检测）', 'info');
       }
       replayZhihuishuFlightRecorderIfRedirected(document);
     }

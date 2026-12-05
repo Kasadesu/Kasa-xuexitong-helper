@@ -3,6 +3,7 @@ import { PANEL_STYLES } from './style';
 import { AppConfig, EnabledQuestionTypes } from '../types';
 import { fetchRemoteModels, getModelSupportedReasoningEfforts } from '../adapters/ai-solver/client';
 import { applyZhihuishuPlaybackRate } from '../core/video-quality';
+import { installShadowRootCapture } from '../core/shadow-capture';
 
 export class FloatingCard extends HTMLElement {
   private shadow: ShadowRoot;
@@ -640,13 +641,21 @@ export class FloatingCard extends HTMLElement {
 
     const captchaAutoSolveCheck = tabContent.querySelector('#cfg-captcha-autosolve') as HTMLInputElement | null;
     captchaAutoSolveCheck?.addEventListener('change', () => {
-      store.updateConfig({ captchaAutoSolve: captchaAutoSolveCheck.checked });
-      store.addLog(
-        captchaAutoSolveCheck.checked
-          ? '已开启点选式安全验证自动处理（失败仍会暂停并提示人工）'
-          : '已关闭点选式安全验证自动处理',
-        captchaAutoSolveCheck.checked ? 'warning' : 'info'
-      );
+      const enabled = captchaAutoSolveCheck.checked;
+      store.updateConfig({ captchaAutoSolve: enabled });
+      if (enabled) {
+        // 该钩子必须在页面脚本创建验证码之前安装；用户中途开启时只能尽力补装，
+        // 对"之后才创建"的验证码仍然有效。
+        const ok = installShadowRootCapture();
+        store.addLog(
+          ok
+            ? '已开启点选式安全验证自动处理，并安装 shadow root 钩子（该钩子会篡改原型，可能被平台反作弊识别）'
+            : '已开启点选式安全验证自动处理，但 shadow root 钩子安装失败（刷新页面后重试）',
+          'warning'
+        );
+      } else {
+        store.addLog('已关闭点选式安全验证自动处理（shadow root 钩子仍可能已安装，刷新页面可完全移除）', 'info');
+      }
     });
 
     const captchaWaitMinsInput = tabContent.querySelector('#cfg-captcha-wait-mins') as HTMLInputElement | null;
