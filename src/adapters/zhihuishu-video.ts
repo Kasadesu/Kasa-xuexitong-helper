@@ -1694,6 +1694,9 @@ const parsePopupOptions = (dialog: HTMLElement, doc: Document): ParsedOptionItem
   return distinctLetters.size >= 2 ? fallbackParsed : [];
 };
 
+/** 记录最近一次弹题求解是否因“选项未被页面接受选中”而主动止损（防止外层轮询二次重试狂点） */
+let lastPopupStoppedByUnselectedOption = false;
+
 /**
  * Automatically detects and solves Zhihuishu in-video popup quiz dialogs
  */
@@ -1708,6 +1711,7 @@ export const solveZhihuishuPopupTest = async (
     directAnswer?: boolean;
   }
 ): Promise<boolean> => {
+  lastPopupStoppedByUnselectedOption = false;
   const initialDialog = findVisiblePopupTestDialog(doc);
   if (!initialDialog) return false;
 
@@ -1900,6 +1904,32 @@ export const solveZhihuishuPopupTest = async (
         }
       }
 
+      const anySelected = parsedOptions.some((o) => isPopupOptionSelected(o.el));
+      if (!anySelected) {
+        lastPopupStoppedByUnselectedOption = true;
+        recordZhihuishuFlightEvent(
+          '弹题选项未选中，已停止自动关闭',
+          `第 ${qIdx + 1} 题选项点击未生效`,
+          doc
+        );
+        store.updateProgress({ status: 'paused', currentTime: '弹题需人工点选' });
+        store.addLog(
+          `智慧树弹题第 ${qIdx + 1} 题未能选中任何选项（可能被页面校验拦截），已立即停止点击关闭/重试，请手动勾选并关闭弹窗`,
+          'error'
+        );
+        try {
+          const gmNotify = (globalThis as any).GM_notification;
+          if (typeof gmNotify === 'function') {
+            gmNotify({
+              title: '智慧树随堂弹题需人工处理',
+              text: '选项未能自动选中，脚本已停止点击以防触发风控，请手动点选并关闭弹题。',
+              timeout: 12000
+            });
+          }
+        } catch {}
+        return false;
+      }
+
       store.addLog(
         `智慧树弹题第 ${qIdx + 1} 题已作答: [${matchedOptions.map((o) => o.letter).join(', ')}]`,
         'success'
@@ -1925,12 +1955,13 @@ export const solveZhihuishuPopupTest = async (
     recordZhihuishuFlightEvent('点击随堂弹题主按钮', describeClickTarget(primaryBtn), doc);
     const btnLabel = (primaryBtn.innerText || primaryBtn.textContent || '').replace(/\s+/g, '');
     // 提交/关闭按钮必须"确保生效"：平台自研组件对合成事件链响应不可靠，
-    // 会出现"已点击"但弹窗不关的情况，因此带校验并允许原生兜底。
+    // 会出现"已点击"但弹窗不关的情况，因此带校验并允许最多 1 次原生兜底（避免连发多次裸 click）。
     const closeMode = await clickWithVerify(primaryBtn, {
       signal,
       scrollIntoView: false,
       verify: () => !findVisiblePopupTestDialog(doc),
-      checkDelayMs: 220
+      checkDelayMs: 220,
+      maxNativeAttempts: 1
     });
     store.addLog(
       btnLabel.includes('提交')
@@ -1951,9 +1982,19 @@ export const solveZhihuishuPopupTest = async (
     }
   }
 
-  // Phase 2: If post-submit explanation/result view stays open, click "继续学习 / 关闭 / 确定"
+  // Phase 2: 提交后弹窗仍在（典型形态：主按钮变成灰色「已提交」，且没有「继续学习」）
+  //
+  // 线上实拍：答完提交后，按钮变灰、文案变「已提交」，弹窗上**没有任何可点的
+  // 关闭按钮**（没有"继续学习"，右上角的 × 也点不到），弹窗不会自己消失，
+  // 于是刷课被永久挡住。日志表现为
+  //   [弹题关闭] 拟真点击未生效，已用原生点击兜底（native）
+  //   → 智慧树随堂弹题未能自动关闭，已停止重试
+  //
+  // 注意判定条件：这里**不能**写成 `remainingDialog && primaryBtn`。
+  // primaryBtn 可能为 null（例如首阶段没找到按钮，或按钮已被禁用后重新查询），
+  // 那样整段第二阶段会被静默跳过，兜底逻辑形同不存在。
   const remainingDialog = findVisiblePopupTestDialog(doc);
-  if (remainingDialog && primaryBtn) {
+  if (remainingDialog) {
     const secondaryBtn = findPopupCloseButton(remainingDialog, doc, {
       excludeEl: primaryBtn,
       postSubmit: true
@@ -1964,7 +2005,8 @@ export const solveZhihuishuPopupTest = async (
         signal,
         scrollIntoView: false,
         verify: () => !findVisiblePopupTestDialog(doc),
-        checkDelayMs: 220
+        checkDelayMs: 220,
+        maxNativeAttempts: 1
       });
       store.addLog('已点击弹题提交后关闭/继续学习按钮', 'info');
       if (closeMode2 !== 'human') {
@@ -1985,7 +2027,12 @@ export const solveZhihuishuPopupTest = async (
     //   ① 点右上角关闭按钮（各种可能的选择器）
     //   ② 点遮罩层（Element UI 默认 click-on-modal 可关）
     //   ③ 发送 ESC（Element UI 默认 close-on-press-escape）
-    if (findVisiblePopupTestDialog(doc) && !signal.aborted && isCurrent()) {
+    if (
+      findVisiblePopupTestDialog(doc) &&
+      !signal.aborted &&
+      isCurrent() &&
+      isRealBrowserDom(remainingDialog)
+    ) {
       const closed = await forceClosePopupDialog(doc, remainingDialog, signal, isCurrent);
       if (closed) {
         store.addLog('弹题弹窗已通过兜底方式关闭', 'success');
@@ -4225,16 +4272,23 @@ export const playZhihuishuVideoTask = async (
             } else {
               const stillVisible = findVisiblePopupTestDialog(doc);
               if (stillVisible) {
-                const updatedAttempts = Math.max(
-                  popupAttemptMap.get(stillVisible) ?? 0,
-                  dialogSig ? (popupSigAttempts.get(dialogSig) ?? 0) : 0
-                );
-                if (updatedAttempts >= 2 && trippedPopupSig !== dialogSig) {
-                  trippedPopupSig = dialogSig;
-                  store.addLog(
-                    '智慧树随堂弹题未能自动关闭，已停止重试以防异常，请手动关闭弹窗',
-                    'error'
+                if (lastPopupStoppedByUnselectedOption) {
+                  // 选项未被页面接受选中时立刻熔断，不再二次重试以防连续点击触发风控
+                  popupAttemptMap.set(stillVisible, 2);
+                  if (dialogSig) popupSigAttempts.set(dialogSig, 2);
+                  trippedPopupSig = dialogSig || '__unselected__';
+                } else {
+                  const updatedAttempts = Math.max(
+                    popupAttemptMap.get(stillVisible) ?? 0,
+                    dialogSig ? (popupSigAttempts.get(dialogSig) ?? 0) : 0
                   );
+                  if (updatedAttempts >= 2 && trippedPopupSig !== dialogSig) {
+                    trippedPopupSig = dialogSig;
+                    store.addLog(
+                      '智慧树随堂弹题未能自动关闭，已停止重试以防异常，请手动关闭弹窗',
+                      'error'
+                    );
+                  }
                 }
               }
             }

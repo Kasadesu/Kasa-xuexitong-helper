@@ -10959,6 +10959,85 @@ C 是温迪（风神巴巴托斯）
         assert.equal(found13, lesson131, '首次合成点击未展开时，应通过键盘 Enter 展开第十三章并命中 13.1');
         assert.equal(scrolledIntoViewCount, 1, '展开前必须先将章节头滚入可视区');
         assert.equal(bareHeaderClicks, 0, '展开重试绝不得调用裸 el.click()');
+
+        // 12. 随堂弹题止损回归：若选项点击后未被页面选中，必须立刻中止且绝不点击「关闭 / ×」按钮
+        let rejectOptClicks = 0;
+        let rejectCloseBtnClicks = 0;
+        let rejectHeaderBtnClicks = 0;
+        const rejectedOptA: any = {
+          tagName: 'LI',
+          className: 'topic-item',
+          innerText: 'A. 选项甲',
+          textContent: 'A. 选项甲',
+          style: {},
+          classList: { contains: () => false }, // 模拟页面拒绝选中（始终未激活）
+          getAttribute: () => null,
+          closest: () => null,
+          contains: () => false,
+          querySelector: () => null,
+          click: () => { rejectOptClicks++; }
+        };
+        const rejectCloseBtn: any = {
+          tagName: 'DIV',
+          className: 'btn',
+          innerText: '关闭',
+          textContent: '关闭',
+          style: {},
+          classList: { contains: () => false },
+          hasAttribute: () => false,
+          getAttribute: () => null,
+          closest: () => null,
+          contains: () => false,
+          click: () => { rejectCloseBtnClicks++; }
+        };
+        const rejectHeaderBtn: any = {
+          tagName: 'BUTTON',
+          className: 'el-dialog__headerbtn',
+          innerText: '',
+          textContent: '',
+          style: {},
+          classList: { contains: () => false },
+          hasAttribute: () => false,
+          getAttribute: () => null,
+          closest: () => null,
+          contains: () => false,
+          click: () => { rejectHeaderBtnClicks++; }
+        };
+        const rejectDialog: any = {
+          tagName: 'DIV',
+          className: 'dialog-test',
+          style: { display: 'block', visibility: 'visible' },
+          innerText: '【单选题】测试弹题 A. 选项甲 关闭',
+          textContent: '【单选题】测试弹题 A. 选项甲 关闭',
+          closest: () => null,
+          contains: (n: any) => n === rejectedOptA || n === rejectCloseBtn || n === rejectHeaderBtn,
+          querySelector: (sel: string) =>
+            sel.includes('topic-title') ? { innerText: '1. 【单选题】测试弹题' } : null,
+          querySelectorAll: (sel: string) => {
+            if (sel.includes('.topic-item')) return [rejectedOptA];
+            if (sel.includes('button') || sel.includes('.btn') || sel.includes('headerbtn')) {
+              return [rejectCloseBtn, rejectHeaderBtn];
+            }
+            return [];
+          }
+        };
+        const rejectDoc: any = {
+          defaultView: {
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+          },
+          querySelectorAll: (sel: string) => (sel.includes('.dialog-test') ? [rejectDialog] : [])
+        };
+        const rejectSolved = await solveZhihuishuPopupTest(
+          rejectDoc,
+          new AbortController().signal,
+          () => true,
+          { reactionDelayMs: 5, closeDelayMs: 5, verifyCloseDelayMs: 5, directAnswer: true }
+        );
+        assert.equal(rejectSolved, false, '选项未被选中时必须返回 false 立即止损');
+        assert.ok(rejectOptClicks >= 1, '应尝试点击一次选项');
+        assert.equal(rejectCloseBtnClicks, 0, '选项未选中时绝不可点击底部关闭按钮');
+        assert.equal(rejectHeaderBtnClicks, 0, '选项未选中时绝不可点击右上角关闭按钮');
+        assert.equal(rejectDialog.style.display, 'block', '选项未选中时绝不可强行隐藏弹题弹窗');
       } finally {
         (globalThis as any).unsafeWindow = prevUnsafeWindow;
         resetQualityState();
