@@ -29281,6 +29281,112 @@ input:checked + .toggle-slider:before {
 		lastSideEffectAt = 0;
 		burstCount = 0;
 	};
+	var VUE_ROOT_SELECTORS = [
+		".chapterScrollbar",
+		".el-scrollbar",
+		".box-right",
+		"[class*=\"chapter\"]"
+	];
+	var findZhihuishuVueComponent = (doc) => {
+		for (const sel of VUE_ROOT_SELECTORS) {
+			let nodes = [];
+			try {
+				nodes = Array.from(doc.querySelectorAll(sel));
+			} catch {
+				continue;
+			}
+			for (const node of nodes) {
+				let cur = node.__vue__ ?? null;
+				let depth = 0;
+				while (cur && depth < 4) {
+					const methods = cur.$options?.methods;
+					if (methods && typeof methods["videoClick"] === "function") return cur;
+					cur = cur.$parent ?? null;
+					depth++;
+				}
+			}
+		}
+		return null;
+	};
+	var isLessonDone = (lesson) => {
+		const status = lesson?.isStudiedLesson;
+		const pct = Number(lesson?.percentage ?? 0);
+		if (status === 1) return true;
+		if (status === 2 && pct > 81) return true;
+		return false;
+	};
+	var collectLessons = (vm) => {
+		const out = [];
+		const list = vm?.videoList;
+		if (!Array.isArray(list)) return out;
+		list.forEach((chapter, chapterIndex) => {
+			const lessons = chapter?.videoLessons;
+			if (!Array.isArray(lessons)) return;
+			lessons.forEach((lesson, lessonIndex) => {
+				if (Number(lesson?.ishaveChildrenLesson) > 0 && Array.isArray(lesson?.videoSmallLessons)) return;
+				out.push({
+					chapter,
+					chapterIndex,
+					lesson,
+					lessonIndex,
+					key: `${chapter?.id ?? chapterIndex}-${lesson?.id ?? lessonIndex}`
+				});
+			});
+		});
+		return out;
+	};
+	var findCurrentIndex = (vm, refs) => {
+		const curId = vm?.videoDetail?.id ?? vm?.lessonId ?? vm?.smallLessonId ?? null;
+		if (curId == null) return -1;
+		return refs.findIndex((r) => String(r.lesson?.id) === String(curId) || String(r.lesson?.videoId) === String(curId));
+	};
+	var switchLessonViaVue = (vm, ref) => {
+		try {
+			const raw = (vm?.$options?.methods)?.["videoClick"];
+			if (typeof raw !== "function") return false;
+			raw.call(vm, ref.chapter, ref.chapterIndex, ref.lesson, ref.lessonIndex, null, null);
+			return true;
+		} catch (err) {
+			store.addLog(`[Vue切集] 调用 videoClick 失败: ${String(err)}`, "warning");
+			return false;
+		}
+	};
+	var tryVueSwitchToNextLesson = (doc) => {
+		const vm = findZhihuishuVueComponent(doc);
+		if (!vm) return {
+			switched: false,
+			reason: "未找到 Vue 组件实例（可能平台改版或非 AI 课程页）"
+		};
+		const refs = collectLessons(vm);
+		if (refs.length === 0) return {
+			switched: false,
+			reason: "组件数据中未取到小节列表（videoList 为空）"
+		};
+		const curIdx = findCurrentIndex(vm, refs);
+		if (curIdx < 0) return {
+			switched: false,
+			reason: "未能定位当前小节在列表中的位置"
+		};
+		const order = [];
+		for (let i = curIdx + 1; i < refs.length; i++) order.push(i);
+		for (let i = 0; i < curIdx; i++) order.push(i);
+		for (const i of order) {
+			const ref = refs[i];
+			if (isLessonDone(ref.lesson)) continue;
+			if (!switchLessonViaVue(vm, ref)) return {
+				switched: false,
+				reason: "videoClick 调用抛错"
+			};
+			return {
+				switched: true,
+				target: `${ref.lesson?.name ?? "(未命名)"} (章节${ref.chapterIndex + 1}-小节${ref.lessonIndex + 1})`
+			};
+		}
+		return {
+			switched: false,
+			reason: "列表中没有未完成的小节"
+		};
+	};
 	var SYSTEM_PROMPT = [
 		"你在做点选验证码的坐标定位。看到图片和提示后，只回一个 JSON，不要写任何解释。",
 		"",
@@ -32844,7 +32950,18 @@ input:checked + .toggle-slider:before {
 				recordSessionCompletedLesson(doc, prevLessonTitle);
 				recordZhihuishuFlightEvent("判定当前视频完成", `${prevLessonTitle} (进度 ${videoElement && videoElement.duration > 0 ? `${Math.round(videoElement.currentTime / videoElement.duration * 1e3) / 10}%` : "unknown"}, ended=${Boolean(videoElement?.ended)})`, doc);
 				if (store.config.autoNextChapter && context.isCurrent() && !context.signal.aborted) {
-					const nextItem = await findOrExpandNextZhihuishuVideoItem(doc, context.signal, context.isCurrent, { expandDelayMs: options?.chapterExpandDelayMs });
+					let vueSwitchAttempted = false;
+					try {
+						const vueDecision = tryVueSwitchToNextLesson(doc);
+						if (vueDecision.switched) {
+							vueSwitchAttempted = true;
+							store.addLog(`[Vue切集] 已通过组件方法切至：${vueDecision.target}（零 DOM 点击，不触发脚本检测）`, "success");
+							recordZhihuishuFlightEvent("Vue方法切集", vueDecision.target ?? "", doc);
+						} else if (vueDecision.reason) store.addLog(`[Vue切集] 跳过：${vueDecision.reason}，回退到 DOM 点击`, "info");
+					} catch (err) {
+						store.addLog(`[Vue切集] 异常，回退到 DOM 点击: ${String(err)}`, "warning");
+					}
+					const nextItem = vueSwitchAttempted ? null : await findOrExpandNextZhihuishuVideoItem(doc, context.signal, context.isCurrent, { expandDelayMs: options?.chapterExpandDelayMs });
 					if (settled || !context.isCurrent() || context.signal.aborted) return finish();
 					if (nextItem) {
 						const delayMs = getHumanJitterDelay(store.config.randomDelayBase, store.config.randomDelayJitter);

@@ -18,6 +18,7 @@ import { awaitSideEffectSlot, resetPacingState } from '../core/pacing';
 import { getAllNestedIframes } from '../core/iframe';
 import { findCaptchaFrameInDocument, getCapturedShadowRoots } from '../core/shadow-capture';
 import { scheduleLowestQualitySwitch, applyZhihuishuPlaybackRate } from '../core/video-quality';
+import { tryVueSwitchToNextLesson } from '../core/vue-switch';
 import { IframeContext, Question } from '../types';
 import { queryAiAnswer } from './ai-solver/client';
 import {
@@ -3700,12 +3701,39 @@ export const playZhihuishuVideoTask = async (
       );
 
       if (store.config.autoNextChapter && context.isCurrent() && !context.signal.aborted) {
-        const nextItem = await findOrExpandNextZhihuishuVideoItem(
-          doc,
-          context.signal,
-          context.isCurrent,
-          { expandDelayMs: options?.chapterExpandDelayMs }
-        );
+        // ── 首选：Vue 组件方法直调（零 DOM 点击）─────────────────────────
+        //
+        // 平台的 videoClick 第一行就判 `args[last] instanceof PointerEvent && !isTrusted`，
+        // 命中即调 notTrustScript()。合成点击必然踩中，且会招致后续风控。
+        // 直接调视频组件的 videoClick 并**不传第 7 个参数**，即可完全跳过该检查，
+        // 同时还能享受官方分支"切集前先保存进度"的副作用。
+        //
+        // 保留 DOM 点击作为回退：平台改版后 Vue 结构可能变化，不能让切集整个失效。
+        let vueSwitchAttempted = false;
+        try {
+          const vueDecision = tryVueSwitchToNextLesson(doc);
+          if (vueDecision.switched) {
+            vueSwitchAttempted = true;
+            store.addLog(
+              `[Vue切集] 已通过组件方法切至：${vueDecision.target}（零 DOM 点击，不触发脚本检测）`,
+              'success'
+            );
+            recordZhihuishuFlightEvent('Vue方法切集', vueDecision.target ?? '', doc);
+          } else if (vueDecision.reason) {
+            store.addLog(`[Vue切集] 跳过：${vueDecision.reason}，回退到 DOM 点击`, 'info');
+          }
+        } catch (err) {
+          store.addLog(`[Vue切集] 异常，回退到 DOM 点击: ${String(err)}`, 'warning');
+        }
+
+        const nextItem = vueSwitchAttempted
+          ? null
+          : await findOrExpandNextZhihuishuVideoItem(
+              doc,
+              context.signal,
+              context.isCurrent,
+              { expandDelayMs: options?.chapterExpandDelayMs }
+            );
         if (settled || !context.isCurrent() || context.signal.aborted) {
           return finish();
         }
