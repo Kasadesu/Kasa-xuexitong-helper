@@ -186,6 +186,11 @@ import {
   getWrappedListenerCount,
   resetTrustSpoofForTest
 } from '../src/core/trust-spoof';
+import {
+  findZhihuishuVueComponent,
+  tryVueSwitchToNextLesson,
+  describeVueSwitchCapability
+} from '../src/core/vue-switch';
 
 describe('Quiz Adapter 单元测试', () => {
 
@@ -13639,6 +13644,144 @@ C 是温迪（风神巴巴托斯）
         (globalThis as any).unsafeWindow = prevUnsafe;
         resetTrustSpoofForTest();
       }
+    });
+    it('25.24 Vue 零点击切集：直调 videoClick 且不传 PointerEvent，跳过平台的 notTrustScript 检测', async () => {
+      // 平台源码（stuStudy.*.js）中 videoClick 的第一行：
+      //   if (args[args.length-1] instanceof PointerEvent && !args[args.length-1].isTrusted)
+      //     this['notTrustScript']();
+      //
+      // 模板绑定是 videoClick(chapter, chapterIdx, lesson, lessonIdx, null, null, e)。
+      // 因此只要**不传第 7 个参数**，`null instanceof PointerEvent` 为 false，
+      // 就完全跳过检测，走官方切集分支。
+
+      // 构造一个贴近平台数据结构的 Vue 组件实例
+      const makeLesson = (id: number, name: string, studied: number, pct: number) => ({
+        id,
+        name,
+        chapterId: 100,
+        videoId: id + 1,
+        isStudiedLesson: studied,
+        percentage: pct,
+        ishaveChildrenLesson: 0
+      });
+
+      const lessonA = makeLesson(1001, '1.1 已完成', 1, 100);
+      const lessonB = makeLesson(1002, '1.2 未完成', 0, 0);
+      const lessonC = makeLesson(1003, '1.3 未完成', 0, 0);
+      const lessonD = makeLesson(1004, '2.1 已完成', 1, 100);
+
+      const chapter1 = { id: 11, name: '章1', videoLessons: [lessonA, lessonB, lessonC] };
+      const chapter2 = { id: 12, name: '章2', videoLessons: [lessonD] };
+
+      // 记录每次调用收到的参数个数与内容——这是本用例的核心断言依据
+      const calls: Array<{ argc: number; args: any[] }> = [];
+      let notTrustCalled = 0;
+
+      const videoClickImpl = function (this: any, ...args: any[]) {
+        calls.push({ argc: args.length, args: args.slice() });
+        // 复刻平台的检测逻辑（用真实的 instanceof 语义：null 不是 PointerEvent）
+        const last = args[args.length - 1];
+        if (typeof PointerEvent !== 'undefined' && last instanceof PointerEvent && last.isTrusted === false) {
+          notTrustCalled++;
+          return;
+        }
+        // 正常分支
+      };
+
+      const vm: any = {
+        videoList: [chapter1, chapter2],
+        videoDetail: { id: 1001 }, // 当前正在学 1.1
+        $options: { methods: { videoClick: videoClickImpl } },
+        $parent: null
+      };
+
+      // 把组件实例挂到一个能被 findZhihuishuVueComponent 找到的节点上
+      const hostEl: any = { __vue__: vm, tagName: 'DIV', className: 'chapterScrollbar' };
+      const doc: any = {
+        querySelectorAll: (sel: string) => (String(sel).includes('chapter') ? [hostEl] : []),
+        querySelector: () => null
+      };
+
+      // 1. 能定位到组件
+      const found = findZhihuishuVueComponent(doc);
+      assert.equal(found, vm, '必须能从 DOM 节点向上找到带 videoClick 的组件实例');
+
+      const capDesc = describeVueSwitchCapability(doc);
+      assert.ok(capDesc.includes('小节总数=4'), `诊断应报告 4 个可播放小节，实际: ${capDesc}`);
+
+      // 2. 切集：当前在 1001，下一个未完成是 1002
+      const decision = tryVueSwitchToNextLesson(doc);
+      assert.equal(decision.switched, true, '必须成功发出切集调用');
+      assert.ok(
+        String(decision.target).includes('1.2 未完成'),
+        `应切到 1.2，实际: ${decision.target}`
+      );
+
+      // 3. **核心断言**：只传了 6 个参数，最后一个不是 PointerEvent
+      assert.equal(calls.length, 1, '应只调用一次 videoClick');
+      assert.equal(
+        calls[0].argc,
+        6,
+        `必须只传 6 个参数（第 7 位是平台用于识别脚本的 PointerEvent 检测位），实际传了 ${calls[0].argc} 个`
+      );
+      assert.equal(
+        notTrustCalled,
+        0,
+        '绝不能触发平台的 notTrustScript 检测分支（这是整个方案的目的）'
+      );
+
+      // 4. 参数语义必须正确：chapter, chapterIdx, lesson, lessonIdx
+      assert.equal(calls[0].args[0], chapter1, '第 1 参必须是章节对象');
+      assert.equal(calls[0].args[1], 0, '第 2 参必须是章节索引');
+      assert.equal(calls[0].args[2], lessonB, '第 3 参必须是小节对象');
+      assert.equal(calls[0].args[3], 1, '第 4 参必须是小节索引');
+
+      // 5. 对照实验：如果真的传了 PointerEvent 且 isTrusted=false，平台会拦下
+      //    （证明第 6 参省略是有效的，而非检测逻辑本身失效）
+      calls.length = 0;
+      notTrustCalled = 0;
+      if (typeof PointerEvent !== 'undefined') {
+        const fakePointer: any = new PointerEvent('click');
+        // Node 环境可能不支持 PointerEvent，做存在性保护
+        try {
+          videoClickImpl.call(vm, chapter1, 0, lessonB, 1, null, null, fakePointer);
+          assert.equal(
+            notTrustCalled,
+            1,
+            '对照：传了 isTrusted=false 的 PointerEvent 时必须被平台拦下（说明省略第 7 参确实有效）'
+          );
+        } catch {
+          // 环境不支持 PointerEvent，跳过对照实验
+        }
+      }
+
+      // 6. 找不到组件时不得抛错，必须安全回退
+      const emptyDoc: any = { querySelectorAll: () => [], querySelector: () => null };
+      assert.equal(findZhihuishuVueComponent(emptyDoc), null, '找不到组件时应返回 null');
+      const fallback = tryVueSwitchToNextLesson(emptyDoc);
+      assert.equal(fallback.switched, false, '找不到组件时必须返回未切换，交由 DOM 点击回退');
+      assert.ok(
+        String(fallback.reason).includes('未找到'),
+        `回退原因应说明未找到组件，实际: ${fallback.reason}`
+      );
+
+      // 7. 全部已完成时不应重复切同一节
+      const allDoneVm: any = {
+        videoList: [{ id: 21, name: '章1', videoLessons: [makeLesson(2001, 'a', 1, 100)] }],
+        videoDetail: { id: 2001 },
+        $options: { methods: { videoClick: videoClickImpl } }
+      };
+      const allDoneHost: any = { __vue__: allDoneVm, className: 'chapterScrollbar' };
+      const allDoneDoc: any = {
+        querySelectorAll: (sel: string) => (String(sel).includes('chapter') ? [allDoneHost] : []),
+        querySelector: () => null
+      };
+      const noNext = tryVueSwitchToNextLesson(allDoneDoc);
+      assert.equal(noNext.switched, false, '全部已完成时不应发起切换');
+      assert.ok(
+        String(noNext.reason).includes('没有未完成'),
+        `应说明无未完成小节，实际: ${noNext.reason}`
+      );
     });
   });
 });
