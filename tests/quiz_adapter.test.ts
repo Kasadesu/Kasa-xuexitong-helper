@@ -186,6 +186,13 @@ import {
   getWrappedListenerCount,
   resetTrustSpoofForTest
 } from '../src/core/trust-spoof';
+import {
+  installVisibilitySpoof,
+  isVisibilitySpoofInstalled,
+  getSpoofedVisibilityProps,
+  getRealPageHidden,
+  resetVisibilitySpoofForTest
+} from '../src/core/visibility-spoof';
 
 describe('Quiz Adapter 单元测试', () => {
 
@@ -13638,6 +13645,98 @@ C 是温迪（风神巴巴托斯）
         (globalThis as any).window = prevWin;
         (globalThis as any).unsafeWindow = prevUnsafe;
         resetTrustSpoofForTest();
+      }
+    });
+
+    it('25.23 页面可见性伪造：覆盖 Document.prototype 的 hidden/visibilityState/hasFocus，且本脚本仍能读到真实值', async () => {
+      // 平台播放器（乐视 bcloud.js）的实现：
+      //   UiTool.addEvent(document, d + 'visibilitychange', function () {
+      //     'hidden'  == document[d+'VisibilityState'] && dispatch(VPH);
+      //     'visible' == document[d+'VisibilityState'] && dispatch(VPS);
+      //   });
+      // 上层收到 VPH 就暂停播放 → 形成"被暂停→恢复→又被暂停"的循环。
+      //
+      // 与 isTrusted 不同：hidden/visibilityState 是 Document.prototype 上的
+      // 普通 getter，hasFocus 是普通方法，三者都能直接重新定义。
+
+      const prevWin = (globalThis as any).window;
+      const prevUnsafe = (globalThis as any).unsafeWindow;
+
+      try {
+        // 1. 构造一个"真实状态为后台"的 Document.prototype
+        let realHidden = true;
+        const fakeDocProto: any = {};
+        Object.defineProperty(fakeDocProto, 'hidden', {
+          get() {
+            return realHidden;
+          },
+          configurable: true,
+          enumerable: true
+        });
+        Object.defineProperty(fakeDocProto, 'visibilityState', {
+          get() {
+            return realHidden ? 'hidden' : 'visible';
+          },
+          configurable: true,
+          enumerable: true
+        });
+        fakeDocProto.hasFocus = function () {
+          return !realHidden;
+        };
+
+        const fakeWindow: any = { Document: { prototype: fakeDocProto }, document: {} };
+        (globalThis as any).window = fakeWindow;
+        (globalThis as any).unsafeWindow = fakeWindow;
+        resetVisibilitySpoofForTest();
+
+        // 伪造前：读到后台
+        const preDoc: any = Object.create(fakeDocProto);
+        assert.equal(preDoc.hidden, true, '伪造前应读到 hidden=true');
+        assert.equal(preDoc.visibilityState, 'hidden');
+        assert.equal(preDoc.hasFocus(), false);
+
+        // 2. 安装
+        const ok = installVisibilitySpoof();
+        assert.equal(ok, true, '必须安装成功');
+        assert.equal(isVisibilitySpoofInstalled(), true);
+        const names = getSpoofedVisibilityProps();
+        assert.ok(names.includes('hidden'), `必须覆盖 hidden，实际=${names.join(',')}`);
+        assert.ok(names.includes('visibilityState'), `必须覆盖 visibilityState`);
+        assert.ok(names.includes('hasFocus'), `必须覆盖 hasFocus`);
+
+        // 3. 伪造后：页面怎么读都是前台
+        const doc: any = Object.create(fakeDocProto);
+        assert.equal(doc.hidden, false, '伪造后 hidden 必须恒为 false');
+        assert.equal(doc.visibilityState, 'visible', '伪造后 visibilityState 必须恒为 visible');
+        assert.equal(doc.hasFocus(), true, '伪造后 hasFocus 必须恒为 true');
+
+        // 即使真实状态变化，页面读到的仍是 visible（播放器不会收到 VPH）
+        realHidden = true;
+        assert.equal(doc.visibilityState, 'visible', '真实状态为后台时页面仍应读到 visible');
+
+        // 4. 关键：本脚本仍必须能读到真实值，否则自身诊断会被自己骗到
+        assert.equal(
+          getRealPageHidden(doc),
+          true,
+          'getRealPageHidden 必须读到真实的后台状态（否则日志与保护逻辑全部失真）'
+        );
+        realHidden = false;
+        assert.equal(getRealPageHidden(doc), false, '真实切回前台后 getRealPageHidden 应为 false');
+
+        // 5. 反复调用必须幂等
+        assert.equal(installVisibilitySpoof(), true, '重复安装应返回当前已安装状态');
+
+        // 6. getter 的 toString 应伪装成 native（降低被特征比对命中）
+        const desc = Object.getOwnPropertyDescriptor(fakeDocProto, 'visibilityState');
+        assert.ok(desc && typeof desc.get === 'function');
+        assert.ok(
+          /\[native code\]/.test(String(desc!.get)),
+          '伪造的 getter toString 必须伪装成 [native code]'
+        );
+      } finally {
+        (globalThis as any).window = prevWin;
+        (globalThis as any).unsafeWindow = prevUnsafe;
+        resetVisibilitySpoofForTest();
       }
     });
   });
