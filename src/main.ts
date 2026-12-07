@@ -5,6 +5,14 @@ import { replayZhihuishuFlightRecorderIfRedirected } from './adapters/zhihuishu-
 import { installClickTrustProbe } from './core/human-input';
 import { installShadowRootCapture } from './core/shadow-capture';
 import { installTrustSpoof, getWrappedListenerCount } from './core/trust-spoof';
+import { installVisibilitySpoof, getSpoofedVisibilityProps } from './core/visibility-spoof';
+
+/**
+ * 可见性伪造也必须在页面脚本读取之前就位：乐视播放器 SDK（bcloud.js）
+ * 在初始化时就注册了 visibilitychange 监听并当场读取 visibilityState。
+ * 因此与 trust-spoof 一样放在模块顶层、init() 之前。
+ */
+const visibilitySpoofOk = store.config.spoofVisibility ? installVisibilitySpoof() : false;
 
 /**
  * isTrusted 伪造必须在**平台注册监听器之前**完成，否则装晚了无效
@@ -78,6 +86,17 @@ const init = () => {
             'isTrusted 伪造安装失败：未能接管 EventTarget.prototype，可能是执行时机晚于平台',
             'error'
           );
+        }
+      }
+      if (store.config.spoofVisibility) {
+        if (visibilitySpoofOk) {
+          store.addLog(
+            `已启用可见性伪造：页面恒读到 visible（覆盖 ${getSpoofedVisibilityProps().join(', ')}）。` +
+              '后台定时器仍会被浏览器节流',
+            'warning'
+          );
+        } else {
+          store.addLog('可见性伪造安装失败：未能取得 Document.prototype', 'error');
         }
       }
       replayZhihuishuFlightRecorderIfRedirected(document);

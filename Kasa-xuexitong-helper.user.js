@@ -63,6 +63,7 @@
 		allowHiddenTabSwitch: false,
 		zhihuishuPlaybackRate: 1,
 		spoofIsTrusted: false,
+		spoofVisibility: false,
 		panelMinimized: false,
 		panelPosition: {
 			x: typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth - 340 : 1e3,
@@ -3656,9 +3657,9 @@ input:checked + .toggle-slider:before {
 	};
 	var capturedRoots = [];
 	var MAX_ROOTS = 40;
-	var hookInstalled$1 = false;
-	var hookFailed$1 = false;
-	var getPageWindow$1 = () => {
+	var hookInstalled$2 = false;
+	var hookFailed$2 = false;
+	var getPageWindow$2 = () => {
 		try {
 			if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
 		} catch {}
@@ -3668,11 +3669,11 @@ input:checked + .toggle-slider:before {
 		return null;
 	};
 	var installShadowRootCapture = () => {
-		if (hookInstalled$1) return true;
-		if (hookFailed$1) return false;
-		const proto = getPageWindow$1()?.Element?.prototype;
+		if (hookInstalled$2) return true;
+		if (hookFailed$2) return false;
+		const proto = getPageWindow$2()?.Element?.prototype;
 		if (!proto || typeof proto.attachShadow !== "function") {
-			hookFailed$1 = true;
+			hookFailed$2 = true;
 			return false;
 		}
 		try {
@@ -3695,10 +3696,10 @@ input:checked + .toggle-slider:before {
 				});
 			} catch {}
 			proto.attachShadow = wrapper;
-			hookInstalled$1 = true;
+			hookInstalled$2 = true;
 			return true;
 		} catch {
-			hookFailed$1 = true;
+			hookFailed$2 = true;
 			return false;
 		}
 	};
@@ -4331,6 +4332,23 @@ input:checked + .toggle-slider:before {
 
         <div class="setting-item">
           <div class="setting-label">
+            <span>伪造页面可见性（切后台不被暂停，需刷新生效）</span>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-spoof-visibility" ${cfg.spoofVisibility ? "checked" : ""}>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div style="font-size:11px;color:var(--kasa-text-muted);line-height:1.6;padding:2px 0 0;">
+            智慧树用的乐视播放器 SDK 仅凭 <code>document.visibilityState</code> 判定前后台，
+            切走标签页就会暂停播放，于是出现「被暂停→3 秒后恢复→又被暂停」的循环。<br>
+            开启后页面将恒读到 <code>visible</code>，播放器不再因切后台而暂停。<br>
+            <b>注意</b>：不会解除浏览器对后台标签页的<b>定时器节流</b>（心跳仍可能变慢到约 1 分钟一次）；
+            需刷新页面才生效；服务端仍可能从上报间隔推断真实状态。
+          </div>
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-label">
             <span>等待安全验证的兜底时长（分钟）</span>
           </div>
           <input type="number" min="1" max="120" step="1" class="setting-input" id="cfg-captcha-wait-mins" value="${Math.max(1, Math.round((cfg.captchaWaitGiveUpMs ?? 6e5) / 6e4))}">
@@ -4494,6 +4512,13 @@ input:checked + .toggle-slider:before {
 				store.updateConfig({ allowHiddenTabSwitch: allowHiddenSwitchCheck.checked });
 				store.addLog(allowHiddenSwitchCheck.checked ? "已允许后台切集：页面在后台时也会继续操作（注意后台点击更易触发风控）" : "已关闭后台切集：页面在后台时将暂停切集并等待恢复可见", allowHiddenSwitchCheck.checked ? "warning" : "info");
 			});
+			const spoofVisibilityCheck = tabContent.querySelector("#cfg-spoof-visibility");
+			spoofVisibilityCheck?.addEventListener("change", () => {
+				const enabled = spoofVisibilityCheck.checked;
+				store.updateConfig({ spoofVisibility: enabled });
+				if (enabled) store.addLog("已开启页面可见性伪造，但需刷新页面才能生效（播放器已读取过真实状态）", "warning");
+				else store.addLog("已关闭页面可见性伪造，需刷新页面才能完全恢复", "info");
+			});
 			const spoofIsTrustedCheck = tabContent.querySelector("#cfg-spoof-istrusted");
 			spoofIsTrustedCheck?.addEventListener("change", () => {
 				const enabled = spoofIsTrustedCheck.checked;
@@ -4635,7 +4660,8 @@ input:checked + .toggle-slider:before {
 					captchaWaitGiveUpMs,
 					allowHiddenTabSwitch,
 					zhihuishuPlaybackRate,
-					spoofIsTrusted: spoofIsTrustedCheck ? spoofIsTrustedCheck.checked : Boolean(store.config.spoofIsTrusted)
+					spoofIsTrusted: spoofIsTrustedCheck ? spoofIsTrustedCheck.checked : Boolean(store.config.spoofIsTrusted),
+					spoofVisibility: spoofVisibilityCheck ? spoofVisibilityCheck.checked : Boolean(store.config.spoofVisibility)
 				});
 				store.addLog("AI 配置已成功保存！", "success");
 				if (saveBtn) {
@@ -33626,10 +33652,10 @@ input:checked + .toggle-slider:before {
 		"touchend",
 		"touchmove"
 	]);
-	var hookInstalled = false;
-	var hookFailed = false;
+	var hookInstalled$1 = false;
+	var hookFailed$1 = false;
 	var wrappedListenerCount = 0;
-	var getPageWindow = () => {
+	var getPageWindow$1 = () => {
 		try {
 			if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
 		} catch {}
@@ -33676,11 +33702,11 @@ input:checked + .toggle-slider:before {
 		return !!options;
 	};
 	var installTrustSpoof = () => {
-		if (hookInstalled) return true;
-		if (hookFailed) return false;
-		const proto = getPageWindow()?.EventTarget?.prototype;
+		if (hookInstalled$1) return true;
+		if (hookFailed$1) return false;
+		const proto = getPageWindow$1()?.EventTarget?.prototype;
 		if (!proto || typeof proto.addEventListener !== "function") {
-			hookFailed = true;
+			hookFailed$1 = true;
 			return false;
 		}
 		try {
@@ -33720,6 +33746,95 @@ input:checked + .toggle-slider:before {
 					configurable: true
 				});
 			} catch {}
+			hookInstalled$1 = true;
+			return true;
+		} catch {
+			hookFailed$1 = true;
+			return false;
+		}
+	};
+	var getWrappedListenerCount = () => wrappedListenerCount;
+	var hookInstalled = false;
+	var hookFailed = false;
+	var spoofedProps = [];
+	var realImpl = {};
+	var getPageWindow = () => {
+		try {
+			if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
+		} catch {}
+		try {
+			if (typeof window !== "undefined") return window;
+		} catch {}
+		return null;
+	};
+	var installVisibilitySpoof = () => {
+		if (hookInstalled) return true;
+		if (hookFailed) return false;
+		const docProto = getPageWindow()?.Document?.prototype;
+		if (!docProto) {
+			hookFailed = true;
+			return false;
+		}
+		const done = [];
+		const spoofGetter = (key, value) => {
+			try {
+				const desc = Object.getOwnPropertyDescriptor(docProto, key);
+				if (!desc || typeof desc.get !== "function") return;
+				realImpl[key] = desc;
+				Object.defineProperty(docProto, key, {
+					get: () => value,
+					configurable: desc.configurable,
+					enumerable: desc.enumerable
+				});
+				done.push(String(key));
+			} catch {}
+		};
+		try {
+			spoofGetter("hidden", false);
+			spoofGetter("visibilityState", "visible");
+			spoofGetter("webkitHidden", false);
+			spoofGetter("webkitVisibilityState", "visible");
+			try {
+				if (typeof docProto.hasFocus === "function") {
+					realImpl.hasFocus = Object.getOwnPropertyDescriptor(docProto, "hasFocus");
+					docProto.hasFocus = function() {
+						return true;
+					};
+					done.push("hasFocus");
+				}
+			} catch {}
+			if (done.length === 0) {
+				hookFailed = true;
+				return false;
+			}
+			for (const key of [
+				"hidden",
+				"visibilityState",
+				"webkitHidden",
+				"webkitVisibilityState"
+			]) {
+				const g = Object.getOwnPropertyDescriptor(docProto, key)?.get;
+				if (typeof g === "function") try {
+					Object.defineProperty(g, "toString", {
+						value: () => `function get ${key}() { [native code] }`,
+						configurable: true,
+						writable: true
+					});
+					Object.defineProperty(g, "name", {
+						value: `get ${key}`,
+						configurable: true
+					});
+				} catch {}
+			}
+			try {
+				const f = docProto.hasFocus;
+				if (typeof f === "function") Object.defineProperty(f, "toString", {
+					value: () => "function hasFocus() { [native code] }",
+					configurable: true,
+					writable: true
+				});
+			} catch {}
+			spoofedProps = done;
 			hookInstalled = true;
 			return true;
 		} catch {
@@ -33727,7 +33842,8 @@ input:checked + .toggle-slider:before {
 			return false;
 		}
 	};
-	var getWrappedListenerCount = () => wrappedListenerCount;
+	var getSpoofedVisibilityProps = () => spoofedProps.slice();
+	var visibilitySpoofOk = store.config.spoofVisibility ? installVisibilitySpoof() : false;
 	var trustSpoofOk = store.config.spoofIsTrusted ? installTrustSpoof() : false;
 	var shadowHookOk = store.config.captchaAutoSolve ? installShadowRootCapture() : false;
 	var init = () => {
@@ -33749,6 +33865,10 @@ input:checked + .toggle-slider:before {
 				if (store.config.spoofIsTrusted) {
 					if (trustSpoofOk) store.addLog(`已启用 isTrusted 伪造：已包装 ${getWrappedListenerCount()} 个输入类监听器（对抗性功能，随平台更新可能失效）`, "warning");
 					else store.addLog("isTrusted 伪造安装失败：未能接管 EventTarget.prototype，可能是执行时机晚于平台", "error");
+				}
+				if (store.config.spoofVisibility) {
+					if (visibilitySpoofOk) store.addLog(`已启用可见性伪造：页面恒读到 visible（覆盖 ${getSpoofedVisibilityProps().join(", ")}）。后台定时器仍会被浏览器节流`, "warning");
+					else store.addLog("可见性伪造安装失败：未能取得 Document.prototype", "error");
 				}
 				replayZhihuishuFlightRecorderIfRedirected(document);
 			}

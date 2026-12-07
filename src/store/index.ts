@@ -43,6 +43,7 @@ const DEFAULT_CONFIG: AppConfig = {
   allowHiddenTabSwitch: false,
   zhihuishuPlaybackRate: 1.0,
   spoofIsTrusted: false,
+  spoofVisibility: false,
   panelMinimized: false,
   panelPosition: {
     x: typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth - 340 : 1000,

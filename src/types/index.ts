@@ -68,6 +68,18 @@ export interface AppConfig {
    * 覆盖不到内联属性 onclick；跨域 iframe 无法注入；不解决服务端校验。
    */
   spoofIsTrusted?: boolean;
+  /**
+   * 是否让页面读不到真实的标签页可见性（默认 false）。
+   *
+   * 智慧树使用的乐视播放器 SDK（bcloud.js）仅凭 `document.visibilityState`
+   * 判定前后台，并通过 VPH/VPS 事件通知播放器，通常导致切到后台即暂停播放。
+   * 开启后页面将恒读到 `visible`。
+   *
+   * 局限：不解除浏览器对后台标签页的定时器节流（心跳仍会变慢）；
+   * 本脚本内部的诊断用 getRealPageHidden() 读取真实值，不会被此开关影响；
+   * 服务端仍可能从心跳上报间隔推断真实状态。
+   */
+  spoofVisibility?: boolean;
   panelMinimized: boolean;
   panelPosition: { x: number; y: number };
 }
